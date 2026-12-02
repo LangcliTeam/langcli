@@ -42,6 +42,13 @@ export type AttributedCounter = {
   add(value: number, additionalAttributes?: Attributes): void
 }
 
+// Explicit CLI browser-integration flags: --chrome / --no-chrome / --chromium.
+// Fields are undefined when the corresponding flag was not passed.
+export type ChromeFlagOverride = {
+  chrome?: boolean
+  chromium?: boolean
+}
+
 type State = {
   originalCwd: string
   // Stable project root - set once at startup (including by --worktree flag),
@@ -125,8 +132,8 @@ type State = {
   inMemoryErrorLog: Array<{ error: string; timestamp: string }>
   // Session-only plugins from --plugin-dir flag
   inlinePlugins: Array<string>
-  // Explicit --chrome / --no-chrome flag value (undefined = not set on CLI)
-  chromeFlagOverride: boolean | undefined
+  // Explicit --chrome / --no-chrome / --chromium flag values (undefined = not set on CLI)
+  chromeFlagOverride: ChromeFlagOverride | undefined
   // Use cowork_plugins directory instead of plugins (--cowork flag or env var)
   useCoworkPlugins: boolean
   // Session-only bypass permissions mode flag (not persisted)
@@ -344,7 +351,7 @@ function getInitialState(): State {
     inMemoryErrorLog: [],
     // Session-only plugins from --plugin-dir flag
     inlinePlugins: [],
-    // Explicit --chrome / --no-chrome flag value (undefined = not set on CLI)
+    // Explicit --chrome / --no-chrome / --chromium flag values (undefined = not set on CLI)
     chromeFlagOverride: undefined,
     // Use cowork_plugins directory instead of plugins
     useCoworkPlugins: false,
@@ -1238,11 +1245,13 @@ export function getInlinePlugins(): Array<string> {
   return STATE.inlinePlugins
 }
 
-export function setChromeFlagOverride(value: boolean | undefined): void {
+export function setChromeFlagOverride(
+  value: ChromeFlagOverride | undefined,
+): void {
   STATE.chromeFlagOverride = value
 }
 
-export function getChromeFlagOverride(): boolean | undefined {
+export function getChromeFlagOverride(): ChromeFlagOverride | undefined {
   return STATE.chromeFlagOverride
 }
 

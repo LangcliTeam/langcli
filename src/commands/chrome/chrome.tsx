@@ -109,7 +109,8 @@ function ChromeDoctorMenu({ onDone, report, error }: Props): React.ReactNode {
         )}
 
         <Text dimColor>
-          Usage: langcli --chrome (enable) | langcli --no-chrome (disable)
+          Usage: langcli --chrome (enable Chrome) | langcli --chromium (enable
+          Chromium) | langcli --no-chrome (disable)
         </Text>
       </Box>
     </Dialog>
@@ -132,7 +133,7 @@ export const call = async function (
 
     const output = execFileSync(
       'node',
-      [cliPath, 'doctor', '--json', '--fix', '--browser', 'chrome'],
+      [cliPath, 'doctor', '--json', '--fix', '--browser', 'all'],
       {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],

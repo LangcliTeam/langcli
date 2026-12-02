@@ -356,6 +356,7 @@ import {
   getUserMsgOptIn,
   setAllowedChannels,
   setAllowedSettingSources,
+  setChromeFlagOverride,
   setClientType,
   setCwdState,
   setDirectConnectServerUrl,
@@ -1682,7 +1683,11 @@ async function run(): Promise<CommanderCommand> {
       [] as string[],
     )
     .option('--disable-slash-commands', 'Disable all skills', () => true)
-    .option('--chrome', 'Register and enable mcp-chrome for browser integration')
+    .option('--chrome', 'Register and enable mcp-chrome for Chrome integration')
+    .option(
+      '--chromium',
+      'Register and enable mcp-chrome for Chromium integration',
+    )
     .option('--no-chrome', 'Disable mcp-chrome')
     .option(
       '--file <specs...>',
@@ -2204,9 +2209,6 @@ async function run(): Promise<CommanderCommand> {
           type: 'http',
           url: 'http://127.0.0.1:12306/mcp',
           scope: 'dynamic',
-          headers: {
-            Authorization: 'Bearer my-static-token',
-          },
         },
       };
 
@@ -2326,19 +2328,47 @@ async function run(): Promise<CommanderCommand> {
         }
       }
 
-      // Handle --chrome option: register native messaging host and enable mcp-chrome
-      const chromeOpts = options as { chrome?: boolean }
-      if (chromeOpts.chrome) {
+      // Handle browser integration flags: register native messaging host(s) and
+      // enable mcp-chrome. --chrome and --chromium are combinable (=> "all").
+      const chromeOpts = options as { chrome?: boolean; chromium?: boolean }
+      const wantsChrome = chromeOpts.chrome === true
+      const wantsChromium = chromeOpts.chromium === true
+
+      if (chromeOpts.chrome !== undefined || chromeOpts.chromium !== undefined) {
+        setChromeFlagOverride({
+          chrome: chromeOpts.chrome,
+          chromium: chromeOpts.chromium,
+        })
+      }
+
+      if (chromeOpts.chrome === false) {
+        // Handle --no-chrome option: disable mcp-chrome (takes precedence over
+        // --chromium since the MCP server itself is global)
+        setMcpServerEnabled('mcp-chrome', false)
+        console.log('mcp-chrome has been disabled.')
+      } else if (wantsChrome || wantsChromium) {
         try {
           // Resolve the mcp-chrome-bridge CLI path
           const require = createRequire(import.meta.url)
           const cliPath = require.resolve(
             '@claude-code-best/mcp-chrome-bridge/dist/cli.js',
           )
+          const browser =
+            wantsChrome && wantsChromium
+              ? 'all'
+              : wantsChrome
+                ? 'chrome'
+                : 'chromium'
+          const browserLabel =
+            browser === 'all'
+              ? 'Chrome and Chromium'
+              : browser === 'chrome'
+                ? 'Chrome'
+                : 'Chromium'
 
-          // Run the register command with force flag for Chrome
-          console.log('Registering Chrome native messaging host...')
-          execFileSync('node', [cliPath, 'register', '-f', '--browser', 'chrome'], {
+          // Run the register command with force flag for the requested browser(s)
+          console.log(`Registering ${browserLabel} native messaging host...`)
+          execFileSync('node', [cliPath, 'register', '-f', '--browser', browser], {
             stdio: 'inherit',
           })
 
@@ -2351,10 +2381,6 @@ async function run(): Promise<CommanderCommand> {
           console.error(`Error: Failed to setup mcp-chrome.`)
           process.exit(1)
         }
-      } else if (chromeOpts.chrome === false) {
-        // Handle --no-chrome option: disable mcp-chrome
-        setMcpServerEnabled('mcp-chrome', false)
-        console.log('mcp-chrome has been disabled.')
       }
 
       // Extract strict MCP config flag

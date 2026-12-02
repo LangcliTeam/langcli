@@ -51,7 +51,7 @@ if (userArgs.length > 0) {
   // Full setup sequence
   const steps = [
     ['fix-permissions'],
-    ['register', '--browser', 'chrome'],
+    ['register', '--browser', 'all'],
     ['doctor'],
   ]
 

@@ -248,12 +248,15 @@ function buildInheritedCliFlags(options?: {
     flags.push(`--plugin-dir ${quote([pluginDir])}`)
   }
 
-  // Propagate --chrome / --no-chrome if explicitly set on the CLI
+  // Propagate --chrome / --no-chrome / --chromium if explicitly set on the CLI
   const chromeFlagOverride = getChromeFlagOverride()
-  if (chromeFlagOverride === true) {
+  if (chromeFlagOverride?.chrome === true) {
     flags.push('--chrome')
-  } else if (chromeFlagOverride === false) {
+  } else if (chromeFlagOverride?.chrome === false) {
     flags.push('--no-chrome')
+  }
+  if (chromeFlagOverride?.chromium === true) {
+    flags.push('--chromium')
   }
 
   return flags.join(' ')
