@@ -11,11 +11,11 @@ import {
   MINIMAX_M3_CONFIG,
   CLAUDE_OPUS_4_CONFIG,
   CLAUDE_OPUS_5_CONFIG,
-  GLM_5_2_CONFIG,
+  GLM_5_3_CONFIG,
   GLM_5_3_FLASH_CONFIG,
   GPT_5_6_CONFIG,
   GPT_6_1_CONFIG,
-  MOONSHOT_KIMI_K2_7_CONFIG,
+  MOONSHOT_KIMI_K3_1_CONFIG,
   RING_2_6_1T_CONFIG,
   MIMO_2_6_PRO_CONFIG,
   MIMO_2_6_FLASH_CONFIG,
@@ -132,26 +132,20 @@ export function getCanonicalName(fullModelName: ModelName): ModelShortName {
   if (name.includes('deepseek-flash')) {
     return 'deepseek-flash'
   }
-  if (name.includes('kimi-k2.7-code')) {
-    return 'kimi-k2.7-code'
+  if (name.includes('kimi-k3.1-pro')) {
+    return 'kimi-k3.1-pro'
   }
   if (name.includes('kimi-k2.5')) {
     return 'kimi-k2.5'
   }
-  if (name.includes('kimi-k2')) {
-    return 'kimi-k2'
-  }
-  if (name.includes('moonshot') || name.includes('kimi')) {
-    return 'kimi-k2'
-  }
   if (name.includes('minimax')) {
     return 'minimax-m3'
   }
-  if (name.includes('glm-5.2')) {
-    return 'glm-5.2'
-  }
   if (name.includes('glm-5.3-flash')) {
     return 'glm-5.3-flash'
+  }
+  if (name.includes('glm-5.3')) {
+    return 'glm-5.3'
   }
   if (name.includes('ring-2.6-1t')) {
     return 'ring-2.6-1t'
@@ -216,8 +210,8 @@ export function getPublicModelDisplayName(model: ModelName): string | null {
   if (model === 'claude-opus-4-8') {
     return 'Claude Opus 4.8'
   }
-  if (model === 'glm-5.2') {
-    return 'GLM 5.2'
+  if (model === 'glm-5.3') {
+    return 'GLM 5.3'
   }
   if (model === 'glm-5.3-flash') {
     return 'GLM 5.3 flash'
@@ -228,8 +222,8 @@ export function getPublicModelDisplayName(model: ModelName): string | null {
   if (model === 'gpt-6.1-sol') {
     return 'GPT 6.1 Sol'
   }
-  if (model === 'kimi-k2.7-code') {
-    return 'Kimi K2.7 code'
+  if (model === 'kimi-k3.1-pro') {
+    return 'Kimi K3.1 Pro'
   }
   if (model === 'ring-2.6-1t') {
     return 'Ring 2.6 1T'
@@ -286,8 +280,8 @@ export function parseUserSpecifiedModel(
   if (modelInputTrimmed === 'claude-opus-4-8') {
     return CLAUDE_OPUS_4_CONFIG
   }
-  if (modelInputTrimmed === 'glm-5.2') {
-    return GLM_5_2_CONFIG
+  if (modelInputTrimmed === 'glm-5.3') {
+    return GLM_5_3_CONFIG
   }
   if (modelInputTrimmed === 'glm-5.3-flash') {
     return GLM_5_3_FLASH_CONFIG
@@ -298,8 +292,8 @@ export function parseUserSpecifiedModel(
   if (modelInputTrimmed === 'gpt-6.1-sol') {
     return GPT_6_1_CONFIG
   }
-  if (modelInputTrimmed === 'kimi-k2.7-code') {
-    return MOONSHOT_KIMI_K2_7_CONFIG
+  if (modelInputTrimmed === 'kimi-k3.1-pro') {
+    return MOONSHOT_KIMI_K3_1_CONFIG
   }
   if (modelInputTrimmed === 'ring-2.6-1t') {
     return RING_2_6_1T_CONFIG

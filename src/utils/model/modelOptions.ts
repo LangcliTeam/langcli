@@ -5,11 +5,11 @@ import {
   MINIMAX_M3_CONFIG,
   CLAUDE_OPUS_4_CONFIG,
   CLAUDE_OPUS_5_CONFIG,
-  GLM_5_2_CONFIG,
+  GLM_5_3_CONFIG,
   GLM_5_3_FLASH_CONFIG,
   GPT_5_6_CONFIG,
   GPT_6_1_CONFIG,
-  MOONSHOT_KIMI_K2_7_CONFIG,
+  MOONSHOT_KIMI_K3_1_CONFIG,
   RING_2_6_1T_CONFIG,
   MIMO_2_6_PRO_CONFIG,
   MIMO_2_6_FLASH_CONFIG,
@@ -55,12 +55,12 @@ function getDeepSeekThinkOption(): ModelOption {
   }
 }
 
-function getMoonshotK27Option(): ModelOption {
+function getMoonshotK31Option(): ModelOption {
   return {
-    value: MOONSHOT_KIMI_K2_7_CONFIG,
-    label: 'Kimi K2.7 code',
-    description: 'Kimi K2.7 code · Flagship coding model',
-    descriptionForModel: 'Kimi K2.7 code - Flagship coding model',
+    value: MOONSHOT_KIMI_K3_1_CONFIG,
+    label: 'Kimi K3.1 Pro',
+    description: 'Kimi K3.1 Pro · Moonshot flagship model',
+    descriptionForModel: 'Kimi K3.1 Pro - Moonshot flagship model',
   }
 }
 
@@ -91,12 +91,12 @@ function getClaudeOpus5Option(): ModelOption {
   }
 }
 
-function getGlm52Option(): ModelOption {
+function getGlm53Option(): ModelOption {
   return {
-    value: GLM_5_2_CONFIG,
-    label: 'GLM 5.2',
-    description: 'GLM 5.2 · Z.ai flagship model',
-    descriptionForModel: 'GLM 5.2 - Z.ai flagship model',
+    value: GLM_5_3_CONFIG,
+    label: 'GLM 5.3',
+    description: 'GLM 5.3 · Z.ai flagship model',
+    descriptionForModel: 'GLM 5.3 - Z.ai flagship model',
   }
 }
 
@@ -159,11 +159,10 @@ function getModelOptionsBase(): ModelOption[] {
     getDefaultOptionForUser(),
     getDeepSeekOption(),
     getDeepSeekThinkOption(),
-    getGlm52Option(),
+    getGlm53Option(),
     getGlm53FlashOption(),
     getClaudeOpus5Option(),
-    getClaudeOpus4Option(),
-    getMoonshotK27Option(),
+    getMoonshotK31Option(),
     getGpt56Option(),
     getGpt61Option(),
     getMiniMaxOption(),

@@ -40,7 +40,7 @@ export function modelSupportsEffort(model: string): boolean {
     m.includes('sonnet-4-6') ||
     m.includes('deepseek-flash') ||
     m.includes('deepseek-v4-pro') ||
-    m.includes('glm-5.2') ||
+    m.includes('glm-5.3') ||
     m.includes('glm-5.3-flash') ||
     m.includes('gpt-5.6-sol') ||
     m.includes('gpt-6.1-sol') ||
@@ -75,11 +75,14 @@ export function modelSupportsMaxEffort(model: string): boolean {
   if (model.toLowerCase().includes('deepseek-flash') || model.toLowerCase().includes('deepseek-v4-pro')) {
     return true
   }
-  if (model.toLowerCase().includes('glm-5.2') || model.toLowerCase().includes('glm-5.3-flash')) {
+  if (model.toLowerCase().includes('glm-5.3') || model.toLowerCase().includes('glm-5.3-flash')) {
     return true
   }
   // GPT-5.6/6.1 Sol supports max reasoning effort.
   if (model.toLowerCase().includes('gpt-5.6-sol') || model.toLowerCase().includes('gpt-6.1-sol')) {
+    return true
+  }
+  if (model.toLowerCase().includes('kimi-k3.1-pro')) {
     return true
   }
   if (
@@ -104,10 +107,10 @@ export function modelSupportsXhighEffort(model: string): boolean {
   if (model.toLowerCase().includes('opus-5') || model.toLowerCase().includes('opus-4-8')) {
     return true
   }
-  // GLM-5.2, GPT-5.6 Sol, GPT-6.1 sol, and Ring-2.6-1T support xhigh effort.
+  // GLM-5.3, GPT-5.6 Sol, GPT-6.1 sol, and Ring-2.6-1T support xhigh effort.
   const lower = model.toLowerCase()
   if (
-    lower.includes('glm-5.2') ||
+    lower.includes('glm-5.3') ||
     lower.includes('glm-5.3-flash') ||
     lower.includes('gpt-5.6-sol') ||
     lower.includes('gpt-6.1-sol') ||
