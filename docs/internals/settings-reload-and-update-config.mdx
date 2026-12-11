@@ -1,0 +1,286 @@
+---
+title: "settings.json 自动热加载与 /update-config 机制"
+description: "梳理 /update-config 的职责边界、settings 文件的路径体系、配置改动自动应用到当前 session 的完整链路，以及本次排查中发现并修复的问题。"
+keywords: ["settings.json", "update-config", "热加载", "changeDetector", "applySettingsChange", "zod", "toJSONSchema"]
+---
+
+## TL;DR
+
+- `/update-config` 只是一个**帮你编辑 settings.json 的 skill**，它不负责把配置应用到 session。
+- 配置改动的生效是**自动的**：启动时注册的文件监听（chokidar）发现 `settings.json` 变化后，重新读盘、重载权限/hooks/env，并更新 `AppState`。
+- 旧版本执行 `/update-config` 报 `Undefined cannot be represented in JSON Schema`，失败点只在“skill 提示词生成”，与配置热加载是两条独立链路，所以报错时手改 settings.json 依然生效。
+- 用户级配置目录是 `~/.langcli`（可用 `CLAUDE_CONFIG_DIR` 覆盖），但**全局配置文件**是 `~/.claude.json`，两者不要混淆。
+
+---
+
+## 1. `/update-config` 的职责边界
+
+`/update-config` 是内置 skill（`src/skills/bundled/updateConfig.ts`），本质是一段给模型看的提示词，教它如何往 settings.json 里写 hooks、权限、env 等。它**不读取后应用**配置，也不负责重载。
+
+相关命令分工：
+
+| 命令 | 作用 |
+|------|------|
+| `/update-config` | skill，引导模型**编辑** settings.json |
+| `/config` | 交互式配置面板（theme/model 等简单项） |
+| `/hooks` | 只读查看已配置的 hooks（`components/hooks/HooksConfigMenu.tsx` 注释明确为 read-only） |
+
+### Slash command 的正常展开方式
+
+模型看不到“斜杠命令”这种特殊对象，命令会被展开成两条 user 消息（`src/utils/processUserInput/processSlashCommand.tsx:1170`、`:1237-1252`）：
+
+1. 可见的命令元数据：`<command-message>update-config</command-message><command-name>/update-config</command-name>`
+2. `isMeta: true` 的 skill 正文（UI 隐藏、模型可见）
+
+因此模型 thinking 里出现 “The user invoked /update-config” 是正常现象，不代表命令没有被识别。
+
+---
+
+## 2. 配置路径体系
+
+路径解析集中在 `src/utils/settings/settings.ts` 与 `src/utils/envUtils.ts`。
+
+| 作用域 | 路径 | 解析位置 |
+|--------|------|----------|
+| 用户级 settings | `~/.langcli/settings.json` | `settings.ts:239-242` + `getUserSettingsFilePath()`，根目录来自 `getClaudeConfigHomeDir()` |
+| 项目级 settings | `<cwd>/.claude/settings.json` | `settings.ts:298-305` |
+| 项目本地 settings | `<cwd>/.claude/settings.local.json` | 同上 |
+| `--settings` flag | 传入文件 | `getFlagSettingsPath()` |
+| 企业策略 | managed settings | `getManagedSettingsFilePath()` |
+
+`getClaudeConfigHomeDir()`（`src/utils/envUtils.ts:7-14`）：
+
+```ts
+process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.langcli')
+```
+
+即默认 `~/.langcli`，被 `CLAUDE_CONFIG_DIR` 覆盖。
+
+### 容易混淆：`~/.claude.json` 不是 settings
+
+全局配置文件（含 MCP server 定义、project trust、启动计数等）由 `getGlobalClaudeFile()` 决定（`src/utils/env.ts:14-26`）：
+
+```ts
+join(process.env.CLAUDE_CONFIG_DIR || homedir(), `.claude${suffix}.json`)
+```
+
+默认是 `~/.claude.json`（注意：在 home 下，不在 `~/.langcli` 内）。所以：
+
+- settings / transcripts / skills / plans / debug / memory：`~/.langcli/...`
+- 全局 config 文件：`~/.claude.json`
+
+不要因为品牌是 langcli 就把 `~/.claude.json` 也“修正”掉。
+
+### 其他用户级路径速查
+
+| 数据 | 默认路径 |
+|------|----------|
+| plans | `~/.langcli/plans/`（`utils/plans.ts:94`） |
+| debug 日志 | `~/.langcli/debug/<session-id>.txt`（`utils/debug.ts:234`） |
+| 个人 skills | `~/.langcli/skills/`（`skills/loadSkillsDir.ts:640`） |
+| keybindings | `~/.langcli/keybindings.json`（`keybindings/loadUserBindings.ts:116`） |
+| auto-memory | `~/.langcli/projects/<sanitized-cwd>/memory/`（`memdir/paths.ts:89,229`） |
+| transcripts | `~/.langcli/projects/<sanitized-cwd>/*.jsonl` |
+
+---
+
+## 3. 改动自动应用到 session 的完整链路
+
+入口：`src/main.tsx:675`
+
+```ts
+void settingsChangeDetector.initialize()
+```
+
+（普通模式和 `--bare` 都会执行；`skillChangeDetector` 仅在非 bare 模式启用。）
+
+### 3.1 建立监听
+
+`src/utils/settings/changeDetector.ts`：
+
+1. `getWatchTargets()`（`:180`）遍历所有 settings source，按目录分组。
+2. **只有启动时该目录里至少存在一个 settings 文件，这个目录才会被监听**（`:210-231`）。`~/.langcli/settings.json` 存在，所以用户级目录会被监听。
+3. 对命中的目录，监听其中**所有候选 settings 文件**（包括启动时尚不存在的 `cowork_settings.json` 等）。
+4. chokidar 配置（`:103-141`）：`depth: 0`、`ignoreInitial: true`、`atomic: true`、`awaitWriteFinish`（稳定阈值 1000ms、轮询 500ms）。
+
+### 3.2 变化处理
+
+文件 `change` / `add` / `unlink` 后：
+
+```
+changeDetector.handleChange
+  → fanOut
+      → resetSettingsCache()          // 保证后续读取一定是新盘内容
+      → settingsChanged.emit(source)
+          → 订阅者 applySettingsChange()（REPL）
+```
+
+`src/utils/settings/applySettingsChange.ts:33` 依次做：
+
+1. `getInitialSettings()` 重新从磁盘读取并合并全部 source
+2. `loadAllPermissionRulesFromDisk()` 重载权限规则
+3. `updateHooksConfigSnapshot()` 重载 hooks 快照
+4. `setAppState()` 更新 `settings`，并重建 `toolPermissionContext`（含 plan/auto 模式迁移、effort 同步）
+
+随后 `src/state/onChangeAppState.ts:155-170` 处理副作用：
+
+- settings 对象变化 → 清空 apiKeyHelper / AWS / GCP 凭证缓存
+- `settings.env` 变化 → `applyConfigEnvironmentVariables()` 重新应用环境变量（注释说明为 additive-only：新增/覆盖，不删除）
+
+### 3.3 自身写入抑制
+
+通过 `/config`、Config tool、`updateSettingsForSource()` 等进程内写入会先 `markInternalWrite()`；watcher 在 5 秒窗口内（`INTERNAL_WRITE_WINDOW_MS = 5000`）忽略对应变化，避免自触发回环。写入方本身已经同步更新了内存状态，不影响生效。
+
+### 3.4 时序图
+
+```
+用户编辑 ~/.langcli/settings.json
+        │
+        ▼
+chokidar 事件（等待写入稳定 ~1-1.5s）
+        │
+        ▼
+resetSettingsCache()
+        │
+        ▼
+applySettingsChange()
+  ├─ getInitialSettings()        重新读盘
+  ├─ loadAllPermissionRulesFromDisk()
+  ├─ updateHooksConfigSnapshot()
+  └─ setAppState(settings, permissionContext)
+        │
+        ▼
+onChangeAppState()
+  ├─ 清 auth 缓存
+  └─ settings.env 变化 → applyConfigEnvironmentVariables()
+```
+
+---
+
+## 4. 生效范围与边界
+
+### 会自动生效
+
+- 权限 allow/deny/ask 规则、`permissions.defaultMode`
+- hooks（PreToolUse / PostToolUse / Stop 等）
+- `env` 环境变量、API key helper / 云厂商凭证相关配置
+- `model`、`effortLevel` 等映射到 AppState 的项
+
+### 不会自动生效 / 需要重启
+
+1. **启动时该目录没有任何 settings 文件**：该目录不会被监听。之后新建的 `.claude/settings.json` 不会触发 watcher，需要重启进程。
+2. **只在启动阶段读取一次的配置**：如配置目录本身、部分 UI/初始化开关。改完需重启当前进程。
+3. **非法 JSON / schema 不匹配**：解析失败或字段被丢弃，表面上“改了没反应”。用 `langcli --doctor` 或 debug 日志排查。
+4. 写入稳定等待约 1–1.5 秒，立刻观察可能还是旧值。
+
+> 注：`/update-config` 文档里建议“打开 `/hooks` 一次以重载配置”。本仓库的 `/hooks` 是只读浏览器（`components/hooks/HooksConfigMenu.tsx`），并不能保证重建 watcher；当目录未被监听时，**重启是最可靠的做法**。
+
+### 验证是否触发
+
+```bash
+langcli --debug
+# 修改 ~/.langcli/settings.json 后应看到：
+# Settings changed from userSettings, updating app state
+```
+
+---
+
+## 5. 本次排查发现的问题与修复
+
+### 5.1 `/update-config` 崩溃（根因）
+
+`SettingsSchema` 的 `enabledPlugins` 值类型包含 `z.undefined()`（`src/utils/settings/types.ts:566-570`）：
+
+```ts
+z.record(z.string(), z.union([z.array(z.string()), z.boolean(), z.undefined()]))
+```
+
+zod v4 的 `toJSONSchema` 默认 `unrepresentable: 'throw'`，遇到 `undefined` 直接抛：
+
+```
+Error: Undefined cannot be represented in JSON Schema
+```
+
+`src/skills/bundled/updateConfig.ts:10-14` 在生成 skill 提示词时调用它，异常导致 slash command 展开失败。
+
+修复：与已有的 `src/utils/settings/schemaOutput.ts:6` 保持一致，传入 `unrepresentable: 'any'`。
+
+### 5.2 提示词里的错误路径 / 命令
+
+| 位置 | 修复 |
+|------|------|
+| `updateConfig.ts` 全局 settings 路径 | `~/.claude/settings.json` → `~/.langcli/settings.json` |
+| `updateConfig.ts` 示例日志路径 | `~/.claude/bash-log.txt` → `~/.langcli/bash-log.txt` |
+| `updateConfig.ts` 排障命令 | `claude --debug` → `langcli --debug` |
+| `updateConfig.ts` MCP 指引 | 明确 settings.json 只放审批开关，server 定义在 `.mcp.json` / 全局配置 |
+| `settings/types.ts` 内嵌 JSON Schema 描述 | `strictPluginOnlyCustomization`、`plansDirectory`、`autoMemoryDirectory` 的 `~/.claude` 统一为 `~/.langcli` |
+
+### 5.3 其他 bundled skill / UI 中的同类旧路径
+
+| 位置 | 修复 |
+|------|------|
+| `skills/bundled/keybindings.ts` | `~/.claude/keybindings.json` → `~/.langcli/keybindings.json`（5 处） |
+| `commands/statusline.tsx:15` | 预授权规则改为 `Edit(~/.langcli/settings.json)` |
+| `tools/AgentTool/built-in/statuslineSetup.ts` | 4 处用户目录改为 `~/.langcli` |
+| `skills/bundled/skillify.ts:70` | 个人技能目录改为 `~/.langcli/skills/` |
+| `skills/bundled/stuck.ts:34` | debug 日志路径改为 `~/.langcli/debug/` |
+| `commands/init.ts:70,150` | 个人 instruction 文件示例改为 `~/.langcli/`（该段在 `NEW_INIT` 特性下，当前构建不打包） |
+| `components/skills/SkillsMenu.tsx:128` | UI 提示改为 `~/.langcli/skills/` |
+| `services/tips/tipRegistry.ts:394` | spinner tip 同步修正 |
+| `components/hooks/SelectEventMode.tsx:48` | UI 文案改为 `~/.langcli/settings.json` |
+
+**保持不变（本来就是对的）**：`src/tools/ConfigTool/prompt.ts:62` 的 `~/.claude.json`，因为全局配置文件确实在 `~/.claude.json`（`utils/env.ts:14-26`）。
+
+### 5.4 回归测试
+
+新增 `src/skills/bundled/__tests__/updateConfig.test.ts`，覆盖：
+
+1. 完整 settings schema 能生成（防原崩溃回归）
+2. 提示词包含 `~/.langcli/settings.json`
+3. `[hooks-only]` 分支只返回 hooks 文档，不生成完整 schema
+
+```bash
+bun test src/skills/bundled/__tests__/updateConfig.test.ts
+# 3 pass
+```
+
+---
+
+## 6. 部署提醒
+
+`dist/cli.js` 可以同时被 bun/node 运行。如果 REPL 里仍是旧行为，先确认实际执行的是哪个产物：
+
+```bash
+readlink -f $(which langcli)   # 可能是全局安装的旧版本
+```
+
+更新步骤：
+
+```bash
+bun run build
+npm install -g .
+# 然后重启 REPL（当前进程不会热更新代码）
+```
+
+冒烟验证（不进入 REPL）：
+
+```bash
+node dist/cli.js --bare -p "/update-config"
+```
+
+---
+
+## 7. 代码索引
+
+| 主题 | 位置 |
+|------|------|
+| skill 注册 | `src/skills/bundled/updateConfig.ts`、`src/skills/bundled/index.ts`、`src/skills/bundledSkills.ts` |
+| slash command 展开 | `src/utils/processUserInput/processSlashCommand.tsx:1170,1237-1252` |
+| 用户配置目录 | `src/utils/envUtils.ts:7-14` |
+| 全局配置文件 | `src/utils/env.ts:14-26` |
+| settings 路径 | `src/utils/settings/settings.ts:239-305` |
+| 文件监听 | `src/utils/settings/changeDetector.ts:84,103-141,180-245` |
+| 应用到 AppState | `src/utils/settings/applySettingsChange.ts:33-92` |
+| env / 凭据副作用 | `src/state/onChangeAppState.ts:155-170` |
+| watcher 启动 | `src/main.tsx:675` |
+| schema 生成 | `src/utils/settings/schemaOutput.ts`、`src/utils/settings/types.ts:566-570` |

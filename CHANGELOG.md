@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.56
+
+- Fixed /update-config bugs
+
 ## 0.1.55
 
 - Updated glm-5.2 models to glm-5.3 models
