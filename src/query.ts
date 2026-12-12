@@ -48,6 +48,7 @@ import {
   createUserInterruptionMessage,
   normalizeMessagesForAPI,
   createSystemMessage,
+  createAssistantMessage,
   createAssistantAPIErrorMessage,
   getMessagesAfterCompactBoundary,
   createToolUseSummaryMessage,
@@ -109,6 +110,11 @@ import {
   incrementBudgetContinuationCount,
 } from './bootstrap/state.js'
 import { createBudgetTracker, checkTokenBudget } from './query/tokenBudget.js'
+import {
+  buildToolBatchSignature,
+  collectToolResultContents,
+  ToolCallRepetitionTracker,
+} from './query/toolCallRepetition.js'
 import { count } from './utils/array.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -293,6 +299,11 @@ async function* queryLoop(
   // Snapshot immutable env/statsig/session state once at entry. See QueryConfig
   // for what's included and why feature() gates are intentionally excluded.
   const config = buildQueryConfig()
+
+  // Detects a model stuck re-issuing the same tool call with the same result
+  // across consecutive turns. Spans loop iterations so it must live outside the
+  // while body. See toolCallRepetition.ts for the observed failure mode.
+  const toolRepetitionTracker = new ToolCallRepetitionTracker()
 
   // Fired once per user turn — the prompt is invariant across loop iterations,
   // so per-iteration firing would ask sideQuery the same question N times.
@@ -1304,6 +1315,9 @@ async function* queryLoop(
           turnCount,
           transition: { reason: 'stop_hook_blocking' },
         }
+        // A text-only turn ended the tool streak; don't carry the old count
+        // into the hook-forced continuation.
+        toolRepetitionTracker.reset()
         state = next
         continue
       }
@@ -1340,6 +1354,9 @@ async function* queryLoop(
             turnCount,
             transition: { reason: 'token_budget_continuation' },
           }
+          // Same as stop_hook_blocking: the forced continuation follows a
+          // text-only turn, so start the repetition streak over.
+          toolRepetitionTracker.reset()
           continue
         }
 
@@ -1411,6 +1428,47 @@ async function* queryLoop(
     }
     queryCheckpoint('query_tool_execution_end')
 
+    // Detect runaway repetition. Signature includes the tool inputs AND the
+    // result contents, so legitimate polling (same command, changing output)
+    // does not trip it — only an identical call returning identical output.
+    const repetition = toolRepetitionTracker.observe(
+      buildToolBatchSignature(
+        toolUseBlocks,
+        collectToolResultContents(toolResults),
+      ),
+    )
+
+    // Snapshot queued commands here (before summary generation) so the abort
+    // decision below can defer to pending user input / task notifications
+    // addressed to this agent. Consumed after tool results are yielded.
+    // eslint-disable-next-line custom-rules/require-tool-match-name -- ToolUseBlock.name has no aliases
+    const sleepRan = toolUseBlocks.some(b => b.name === SLEEP_TOOL_NAME)
+    const isMainThread =
+      querySource.startsWith('repl_main_thread') || querySource === 'sdk'
+    const currentAgentId = toolUseContext.agentId
+    const queuedCommandsSnapshot = getCommandsByMaxPriority(
+      sleepRan ? 'later' : 'next',
+    ).filter(cmd => {
+      if (isSlashCommand(cmd)) return false
+      if (isMainThread) return cmd.agentId === undefined
+      return cmd.mode === 'task-notification' && cmd.agentId === currentAgentId
+    })
+    const hasPendingAddressedCommands = queuedCommandsSnapshot.some(
+      cmd => cmd.mode === 'prompt' || cmd.mode === 'task-notification',
+    )
+
+    // Auto-abort only where nobody is watching (subagents/headless SDK). In an
+    // interactive session the user can interrupt, so a false positive should
+    // not end the turn by itself. If new input/notification is already queued
+    // for this agent, consume it this turn instead of killing the agent.
+    const shouldAbortForRepetition =
+      repetition.shouldAbort &&
+      !hasPendingAddressedCommands &&
+      (toolUseContext.agentId !== undefined ||
+        toolUseContext.options.isNonInteractiveSession)
+    // Set when queued input resets the streak; suppresses a stale warning.
+    let repetitionResetThisTurn = false
+
     // Generate tool use summary after tool batch completes — passed to next recursive call
     let nextPendingToolUseSummary:
       | Promise<ToolUseSummaryMessage | null>
@@ -1418,6 +1476,7 @@ async function* queryLoop(
     if (
       config.gates.emitToolUseSummaries &&
       toolUseBlocks.length > 0 &&
+      !shouldAbortForRepetition && // don't pay for a summary we'll discard
       !toolUseContext.abortController.signal.aborted &&
       !toolUseContext.agentId // subagents don't surface in mobile UI — skip the Haiku call
     ) {
@@ -1523,6 +1582,55 @@ async function* queryLoop(
       return { reason: 'hook_stopped' }
     }
 
+    // Terminate a runaway loop before recursing again. The tool results have
+    // already been yielded above, so the transcript stays API-valid.
+    if (shouldAbortForRepetition) {
+      const repeatedToolNames = Array.from(
+        new Set(toolUseBlocks.map(block => block.name)),
+      )
+      logEvent('tengu_tool_call_repetition_aborted', {
+        repeat_count: repetition.count,
+        tool_count: toolUseBlocks.length,
+        agent_type: (toolUseContext.agentType ??
+          'main') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        queryChainId: queryChainIdForAnalytics,
+        queryDepth: queryTracking.depth,
+      })
+      logForDebugging(
+        `Terminating turn: identical tool call repeated ${repetition.count} times (${repeatedToolNames.join(', ')})`,
+        { level: 'warn' },
+      )
+      // Preserve the last real assistant message's usage/requestId so token
+      // accounting and cache-eviction hints are not zeroed out by this
+      // harness-generated terminal message.
+      const lastAssistant = assistantMessages.at(-1)
+      yield {
+        ...createAssistantMessage({
+          content:
+            `Stopped: the same tool call (${repeatedToolNames.join(', ')}) was repeated ` +
+            `${repetition.count} times in a row with identical input and output. ` +
+            `The turn was terminated to avoid a runaway loop.`,
+          usage: lastAssistant?.message.usage as Parameters<
+            typeof createAssistantMessage
+          >[0]['usage'],
+        }),
+        requestId: lastAssistant?.requestId,
+      }
+      // chicago MCP: auto-unhide + lock release on early exit. Same cleanup
+      // as the other early-return paths above. Main thread only.
+      if (feature('CHICAGO_MCP') && !toolUseContext.agentId) {
+        try {
+          const { cleanupComputerUseAfterTurn } = await import(
+            './utils/computerUse/cleanup.js'
+          )
+          await cleanupComputerUseAfterTurn(toolUseContext)
+        } catch {
+          // Failures are silent — this is dogfooding cleanup, not critical path
+        }
+      }
+      return { reason: 'tool_call_repetition' }
+    }
+
     if (tracking?.compacted) {
       tracking.turnCounter++
       logEvent('tengu_post_autocompact_turn', {
@@ -1547,39 +1655,15 @@ async function* queryLoop(
       queryDepth: queryTracking.depth,
     })
 
-    // Get queued commands snapshot before processing attachments.
-    // These will be sent as attachments so Claude can respond to them in the current turn.
-    //
-    // Drain pending notifications. LocalShellTask completions are 'next'
-    // (when MONITOR_TOOL is on) and drain without Sleep. Other task types
-    // (agent/workflow/framework) still default to 'later' — the Sleep flush
-    // covers those. If all task types move to 'next', this branch could go.
-    //
-    // Slash commands are excluded from mid-turn drain — they must go through
-    // processSlashCommand after the turn ends (via useQueueProcessor), not be
-    // sent to the model as text. Bash-mode commands are already excluded by
-    // INLINE_NOTIFICATION_MODES in getQueuedCommandAttachments.
-    //
-    // Agent scoping: the queue is a process-global singleton shared by the
-    // coordinator and all in-process subagents. Each loop drains only what's
-    // addressed to it — main thread drains agentId===undefined, subagents
-    // drain their own agentId. User prompts (mode:'prompt') still go to main
-    // only; subagents never see the prompt stream.
-    // eslint-disable-next-line custom-rules/require-tool-match-name -- ToolUseBlock.name has no aliases
-    const sleepRan = toolUseBlocks.some(b => b.name === SLEEP_TOOL_NAME)
-    const isMainThread =
-      querySource.startsWith('repl_main_thread') || querySource === 'sdk'
-    const currentAgentId = toolUseContext.agentId
-    const queuedCommandsSnapshot = getCommandsByMaxPriority(
-      sleepRan ? 'later' : 'next',
-    ).filter(cmd => {
-      if (isSlashCommand(cmd)) return false
-      if (isMainThread) return cmd.agentId === undefined
-      // Subagents only drain task-notifications addressed to them — never
-      // user prompts, even if someone stamps an agentId on one.
-      return cmd.mode === 'task-notification' && cmd.agentId === currentAgentId
-    })
-
+    // Queued commands were snapshotted above (before summary generation) so
+    // the repetition guard could account for pending input. Drain them now.
+    // These will be sent as attachments so Claude can respond to them in the
+    // current turn. Slash commands are excluded from mid-turn drain — they
+    // must go through processSlashCommand after the turn ends (via
+    // useQueueProcessor), not be sent to the model as text. Agent scoping: the
+    // queue is process-global; each loop drains only what's addressed to it —
+    // main thread drains agentId===undefined, subagents drain their own
+    // task-notifications and never user prompts.
     for await (const attachment of getAttachmentMessages(
       null,
       updatedToolUseContext,
@@ -1643,6 +1727,11 @@ async function* queryLoop(
         }
       }
       removeFromQueue(consumedCommands)
+      // New user/task context arrived mid-turn — the model is no longer
+      // blindly repeating, so start the streak over and don't inject a stale
+      // warning computed before the reset.
+      toolRepetitionTracker.reset()
+      repetitionResetThisTurn = true
     }
 
     // Instrumentation: Track file change attachments after they're added
@@ -1715,8 +1804,22 @@ async function* queryLoop(
     }
 
     queryCheckpoint('query_recursive_call')
+    const repetitionWarning = repetition.shouldWarn && !repetitionResetThisTurn
+      ? createUserMessage({
+          content:
+            `You have called the same tool ${repetition.count} times in a row with identical input and output. ` +
+            `This is almost certainly a loop. Do not repeat this call — change your approach ` +
+            `(different command or tool), or stop and report what you have found so far.`,
+          isMeta: true,
+        })
+      : null
     const next: State = {
-      messages: [...messagesForQuery, ...assistantMessages, ...toolResults],
+      messages: [
+        ...messagesForQuery,
+        ...assistantMessages,
+        ...toolResults,
+        ...(repetitionWarning ? [repetitionWarning] : []),
+      ],
       toolUseContext: toolUseContextWithQueryTracking,
       autoCompactTracking: tracking,
       turnCount: nextTurnCount,

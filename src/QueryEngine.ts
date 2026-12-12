@@ -129,6 +129,32 @@ const snipProjection = feature('HISTORY_SNIP')
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
+/**
+ * Drive an async generator while capturing its return value. The plain
+ * `for await` form discards the generator's return, but QueryEngine needs
+ * query()'s Terminal (e.g. reason 'tool_call_repetition') to report the turn
+ * as an error in the SDK result.
+ */
+async function* captureTerminal<T, R>(
+  source: AsyncGenerator<T, R>,
+  onTerminal: (value: R) => void,
+): AsyncGenerator<T, void> {
+  try {
+    while (true) {
+      const next = await source.next()
+      if (next.done) {
+        onTerminal(next.value)
+        return
+      }
+      yield next.value as T
+    }
+  } finally {
+    // Propagate early exit (consumer return/break/throw) to the source so its
+    // finally blocks (cleanup, MCP shutdown, etc.) still run.
+    await source.return(undefined as never)
+  }
+}
+
 export type QueryEngineConfig = {
   cwd: string
   tools: Tools
@@ -676,18 +702,28 @@ export class QueryEngine {
       ? countToolCalls(this.mutableMessages, SYNTHETIC_OUTPUT_TOOL_NAME)
       : 0
 
-    for await (const message of query({
-      messages,
-      systemPrompt,
-      userContext,
-      systemContext,
-      canUseTool: wrappedCanUseTool,
-      toolUseContext: processUserInputContext,
-      fallbackModel,
-      querySource: 'sdk',
-      maxTurns,
-      taskBudget,
-    })) {
+    // query() returns a Terminal describing why the loop ended. Capture it so
+    // a harness-forced stop (e.g. repeated tool-call loop) can be reported as
+    // an error result rather than a silent success.
+    let queryTerminal: { reason?: string } | undefined
+
+    for await (const message of captureTerminal(
+      query({
+        messages,
+        systemPrompt,
+        userContext,
+        systemContext,
+        canUseTool: wrappedCanUseTool,
+        toolUseContext: processUserInputContext,
+        fallbackModel,
+        querySource: 'sdk',
+        maxTurns,
+        taskBudget,
+      }),
+      terminal => {
+        queryTerminal = terminal as { reason?: string } | undefined
+      },
+    )) {
       // Record assistant, user, and compact boundary messages
       if (
         message.type === 'assistant' ||
@@ -1160,7 +1196,8 @@ export class QueryEngine {
     yield {
       type: 'result',
       subtype: 'success',
-      is_error: isApiError,
+      is_error:
+        isApiError || queryTerminal?.reason === 'tool_call_repetition',
       duration_ms: Date.now() - startTime,
       duration_api_ms: getTotalAPIDuration(),
       num_turns: turnCount,

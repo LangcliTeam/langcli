@@ -27,6 +27,7 @@ import {
 } from '../../utils/abortController.js'
 import { registerCleanup } from '../../utils/cleanupRegistry.js'
 import { getToolSearchOrReadInfo } from '../../utils/collapseReadSearch.js'
+import { SYNTHETIC_MODEL } from '../../utils/messages.js'
 import { enqueuePendingNotification } from '../../utils/messageQueueManager.js'
 import { getAgentTranscriptPath } from '../../utils/sessionStorage.js'
 import {
@@ -106,12 +107,17 @@ export function updateProgressFromMessage(
     return
   }
   const usage = message.message.usage
-  // Keep latest input (it's cumulative in the API), sum outputs
-  tracker.latestInputTokens =
-    usage.input_tokens +
-    (usage.cache_creation_input_tokens ?? 0) +
-    (usage.cache_read_input_tokens ?? 0)
-  tracker.cumulativeOutputTokens += usage.output_tokens
+  // Synthetic messages (loop-abort / max-turns notices) copy the last real
+  // message's usage so the final report keeps accurate totals. Don't let
+  // progress tracking count that usage a second time.
+  if (message.message.model !== SYNTHETIC_MODEL) {
+    // Keep latest input (it's cumulative in the API), sum outputs
+    tracker.latestInputTokens =
+      usage.input_tokens +
+      (usage.cache_creation_input_tokens ?? 0) +
+      (usage.cache_read_input_tokens ?? 0)
+    tracker.cumulativeOutputTokens += usage.output_tokens
+  }
   for (const content of message.message.content) {
     if (content.type === 'tool_use') {
       tracker.toolUseCount++

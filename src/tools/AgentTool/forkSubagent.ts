@@ -13,6 +13,7 @@ import type {
 } from '../../types/message.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { createUserMessage } from '../../utils/messages.js'
+import { DEFAULT_SUBAGENT_MAX_TURNS } from './constants.js'
 import type { BuiltInAgentDefinition } from './loadAgentsDir.js'
 
 /**
@@ -62,7 +63,7 @@ export const FORK_AGENT = {
   whenToUse:
     'Implicit fork — inherits full conversation context. Not selectable via subagent_type; triggered by omitting subagent_type when the fork experiment is active.',
   tools: ['*'],
-  maxTurns: 200,
+  maxTurns: DEFAULT_SUBAGENT_MAX_TURNS,
   model: 'inherit',
   permissionMode: 'bubble',
   source: 'built-in',

@@ -55,7 +55,12 @@ import {
 import { registerFrontmatterHooks } from '../../utils/hooks/registerFrontmatterHooks.js'
 import { clearSessionHooks } from '../../utils/hooks/sessionHooks.js'
 import { executeSubagentStartHooks } from '../../utils/hooks.js'
-import { createUserMessage } from '../../utils/messages.js'
+import {
+  createAssistantMessage,
+  createUserMessage,
+  extractTextContent,
+  SYNTHETIC_MODEL,
+} from '../../utils/messages.js'
 import { getAgentModel } from '../../utils/model/agent.js'
 import type { ModelAlias } from '../../utils/model/aliases.js'
 import {
@@ -80,6 +85,7 @@ import {
 import type { ContentReplacementState } from '../../utils/toolResultStorage.js'
 import { createAgentId } from '../../utils/uuid.js'
 import { resolveAgentTools } from './agentToolUtils.js'
+import { getDefaultSubagentMaxTurns } from './constants.js'
 import { type AgentDefinition, isBuiltInAgent } from './loadAgentsDir.js'
 
 /**
@@ -744,6 +750,14 @@ export async function* runAgent({
   // Track the last recorded message UUID for parent chain continuity
   let lastRecordedUuid: UUID | null = initialMessages.at(-1)?.uuid ?? null
 
+  const effectiveMaxTurns =
+    maxTurns ?? agentDefinition.maxTurns ?? getDefaultSubagentMaxTurns()
+  // Keep the last real assistant message's usage/requestId so the synthetic
+  // max-turns notice below doesn't zero out the agent's reported token usage.
+  let lastAssistantUsage: AssistantMessage['message']['usage'] | undefined
+  let lastAssistantRequestId: string | undefined
+  let lastAssistantText: string | undefined
+
   try {
     for await (const message of query({
       messages: initialMessages,
@@ -753,7 +767,7 @@ export async function* runAgent({
       canUseTool,
       toolUseContext: agentToolUseContext,
       querySource,
-      maxTurns: maxTurns ?? agentDefinition.maxTurns,
+      maxTurns: effectiveMaxTurns,
     })) {
       onQueryProgress?.()
       // Forward subagent API request starts to parent's metrics display
@@ -783,6 +797,39 @@ export async function* runAgent({
 }
 )`,
           )
+          // Surface the truncation to the parent agent without discarding a
+          // partial report. finalizeAgentTool() only reads the last assistant
+          // message's text blocks, so include the most recent real text here.
+          // Skip entirely when the user aborted — the aborted path has its
+          // own handling and this notice would be misleading.
+          if (!agentAbortController.signal.aborted) {
+            const truncationNote =
+              `[Agent stopped after reaching the maxTurns limit (${effectiveMaxTurns}) ` +
+              `without finishing. The report above may be incomplete.]`
+            const notice = {
+              ...createAssistantMessage({
+                content: lastAssistantText
+                  ? `${lastAssistantText}\n\n${truncationNote}`
+                  : `Agent stopped after reaching the maxTurns limit (${effectiveMaxTurns}) ` +
+                    `without finishing before producing a report.`,
+                usage: lastAssistantUsage as Parameters<
+                  typeof createAssistantMessage
+                >[0]['usage'],
+              }),
+              requestId: lastAssistantRequestId,
+            }
+            await recordSidechainTranscript(
+              [notice],
+              agentId,
+              lastRecordedUuid,
+            ).catch(err =>
+              logForDebugging(
+                `Failed to record sidechain transcript: ${err}`,
+              ),
+            )
+            lastRecordedUuid = notice.uuid
+            yield notice
+          }
           break
         }
         yield message as Message
@@ -790,6 +837,23 @@ export async function* runAgent({
       }
 
       if (isRecordableMessage(message)) {
+        if (message.type === 'assistant') {
+          // Only real model responses contribute usage/requestId/text — a
+          // synthetic notice has no API usage and its text is not a report.
+          if (message.message.model !== SYNTHETIC_MODEL) {
+            lastAssistantUsage = message.message.usage
+            lastAssistantRequestId = message.requestId as
+              | string
+              | undefined
+            const text = extractTextContent(
+              Array.isArray(message.message.content)
+                ? message.message.content
+                : [],
+              '\n',
+            )
+            if (text) lastAssistantText = text
+          }
+        }
         // Record only the new message with correct parent (O(1) per message)
         await recordSidechainTranscript(
           [message],
