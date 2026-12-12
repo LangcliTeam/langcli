@@ -15,14 +15,16 @@ import { getSessionId } from '../../../bootstrap/state.js'
  */
 const OPENCODE_SESSION_MODELS = new Set([
   'langrouter/auto',
-  'kimi-k2.7-code',
-  'glm-5.2',
-  'glm-5.3-flash',
-  'minimax-m3',
-  'kimi-k2.5',
-  'mimo-v2.6-pro',
-  'mimo-v2.6-flash',
-  'kimi-k2.6',
+	"kimi-k2.7-code",
+	"glm-5.2",
+	"glm-5.3",
+	"glm-5.3-flash",
+	"MiniMax-M3",
+	"mimo-v2.6-pro",
+	"mimo-v2.6-flash",
+	"kimi-k2.5",
+	"kimi-k2.6",
+	"kimi-k3.1-pro",
 ])
 
 /**

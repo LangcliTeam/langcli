@@ -147,7 +147,7 @@ function get3PFallbackSuggestion(model: string): string | undefined {
   }
   const lowerModel = model.toLowerCase()
   if (lowerModel.includes('opus-4-8') || lowerModel.includes('opus_4_8')) {
-    return getModelStrings().claudeOpus
+    return getModelStrings().claudeOpus4
   }
   if (lowerModel.includes('sonnet-4-6') || lowerModel.includes('sonnet_4_6')) {
     return getModelStrings().deepseekFlash

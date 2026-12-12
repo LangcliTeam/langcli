@@ -210,7 +210,10 @@ export function getModelMaxOutputTokens(model: string): {
   } else if (model === "mimo-v2.6-flash" || model === "mimo-v2.6-pro") {
     defaultTokens = 128_000
     upperLimit = 131000
-  } else if (model === "glm-5.2" || model === "glm-5.3-flash") {
+  } else if (model === "glm-5.3" || model === "glm-5.3-flash") {
+    defaultTokens = 128_000
+    upperLimit = 131072
+  } else if (model === "kimi-k3.1-pro") {
     defaultTokens = 128_000
     upperLimit = 131072
   } else if (model === "langrouter/auto") {

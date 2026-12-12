@@ -8,7 +8,10 @@ import { registerBundledSkill } from '../bundledSkills.js'
  * This keeps the skill prompt in sync with the actual types.
  */
 function generateSettingsSchema(): string {
-  const jsonSchema = toJSONSchema(SettingsSchema(), { io: 'input' })
+  const jsonSchema = toJSONSchema(SettingsSchema(), {
+    io: 'input',
+    unrepresentable: 'any',
+  })
   return jsonStringify(jsonSchema, null, 2)
 }
 
@@ -18,7 +21,7 @@ Choose the appropriate file based on scope:
 
 | File | Scope | Git | Use For |
 |------|-------|-----|---------|
-| \`~/.claude/settings.json\` | Global | N/A | Personal preferences for all projects |
+| \`~/.langcli/settings.json\` | Global | N/A | Personal preferences for all projects |
 | \`.claude/settings.json\` | Project | Commit | Team-wide hooks, permissions, plugins |
 | \`.claude/settings.local.json\` | Project | Gitignore | Personal overrides for this project |
 
@@ -235,7 +238,7 @@ Hooks can return JSON to control behavior:
       "matcher": "Bash",
       "hooks": [{
         "type": "command",
-        "command": "jq -r '.tool_input.command' >> ~/.claude/bash-log.txt"
+        "command": "jq -r '.tool_input.command' >> ~/.langcli/bash-log.txt"
       }]
     }]
   }
@@ -342,7 +345,7 @@ When the user's request is ambiguous, use AskUserQuestion to clarify:
 - Hooks (PreToolUse, PostToolUse, etc.)
 - Complex permission rules (allow/deny arrays)
 - Environment variables
-- MCP server configuration
+- MCP approval flags (\`enableAllProjectMcpServers\`, \`enabledMcpjsonServers\`, \`disabledMcpjsonServers\`) — actual server definitions live in \`.mcp.json\` / global config, not settings.json
 - Plugin configuration
 
 ## Workflow
@@ -434,12 +437,12 @@ User: "Set DEBUG=true"
 ## Troubleshooting Hooks
 
 If a hook isn't running:
-1. **Check the settings file** - Read ~/.claude/settings.json or .claude/settings.json
+1. **Check the settings file** - Read ~/.langcli/settings.json or .claude/settings.json
 2. **Verify JSON syntax** - Invalid JSON silently fails
 3. **Check the matcher** - Does it match the tool name? (e.g., "Bash", "Write", "Edit")
 4. **Check hook type** - Is it "command", "prompt", or "agent"?
 5. **Test the command** - Run the hook command manually to see if it works
-6. **Use --debug** - Run \`claude --debug\` to see hook execution logs
+6. **Use --debug** - Run \`langcli --debug\` to see hook execution logs
 `
 
 export function registerUpdateConfigSkill(): void {
