@@ -42,8 +42,8 @@ export function modelSupportsEffort(model: string): boolean {
     m.includes('deepseek-v4-pro') ||
     m.includes('glm-5.3') ||
     m.includes('glm-5.3-flash') ||
-    m.includes('gpt-5.6-sol') ||
-    m.includes('gpt-6.1-sol') ||
+    m.includes('gpt-6.3-astra') ||
+    m.includes('gpt-6.2-sol') ||
     m.includes('ring-2.6-1t')
   ) {
     return true
@@ -78,8 +78,8 @@ export function modelSupportsMaxEffort(model: string): boolean {
   if (model.toLowerCase().includes('glm-5.3') || model.toLowerCase().includes('glm-5.3-flash')) {
     return true
   }
-  // GPT-5.6/6.1 Sol supports max reasoning effort.
-  if (model.toLowerCase().includes('gpt-5.6-sol') || model.toLowerCase().includes('gpt-6.1-sol')) {
+  // gpt-6.3-astra/6.2 Sol supports max reasoning effort.
+  if (model.toLowerCase().includes('gpt-6.3-astra') || model.toLowerCase().includes('gpt-6.2-sol')) {
     return true
   }
   if (model.toLowerCase().includes('kimi-k3.1-pro')) {
@@ -112,8 +112,8 @@ export function modelSupportsXhighEffort(model: string): boolean {
   if (
     lower.includes('glm-5.3') ||
     lower.includes('glm-5.3-flash') ||
-    lower.includes('gpt-5.6-sol') ||
-    lower.includes('gpt-6.1-sol') ||
+    lower.includes('gpt-6.3-astra') ||
+    lower.includes('gpt-6.2-sol') ||
     lower.includes('ring-2.6-1t')
   ) {
     return true
@@ -299,9 +299,9 @@ export function getEffortLevelDescription(level: EffortLevel): string {
     case 'high':
       return 'Comprehensive implementation with extensive testing and documentation'
     case 'xhigh':
-      return 'Extended reasoning beyond high, short of max (Opus, GLM 5.2, GPT-5.6/6.1, Ring-2.6-1T)'
+      return 'Extended reasoning beyond high, short of max (Opus, GLM 5.2, GPT-6.2/6.3, Ring-2.6-1T)'
     case 'max':
-      return 'Maximum capability with deepest reasoning (Opus, GLM 5.2/5.3 flash, DeepSeek V4 flash/pro, GPT-5.6/6.1 Sol)'
+      return 'Maximum capability with deepest reasoning (Opus, GLM 5.2/5.3 flash, DeepSeek V4 flash/pro, GPT-6.3 Astra/6.2 Sol)'
   }
 }
 

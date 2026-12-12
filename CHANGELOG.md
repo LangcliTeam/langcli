@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.58
+
+- Fixed subagents dead loop 
+
+## 0.1.57
+
+- Added GPT 6.3 Astra model
+
 ## 0.1.56
 
 - Fixed /update-config bugs

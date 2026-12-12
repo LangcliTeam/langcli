@@ -207,6 +207,9 @@ export function getModelMaxOutputTokens(model: string): {
   if (model === "deepseek-flash" || model === "deepseek-v4-pro") {
     defaultTokens = 128_000
     upperLimit = 384000
+  } else if (model === "gpt-6.3-astra" || model === "gpt-6.2-sol") {
+    defaultTokens = 128_000
+    upperLimit = 131072
   } else if (model === "mimo-v2.6-flash" || model === "mimo-v2.6-pro") {
     defaultTokens = 128_000
     upperLimit = 131000
