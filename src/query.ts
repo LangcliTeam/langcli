@@ -1590,6 +1590,7 @@ async function* queryLoop(
       )
       logEvent('tengu_tool_call_repetition_aborted', {
         repeat_count: repetition.count,
+        repeat_period: repetition.period,
         tool_count: toolUseBlocks.length,
         agent_type: (toolUseContext.agentType ??
           'main') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1597,7 +1598,8 @@ async function* queryLoop(
         queryDepth: queryTracking.depth,
       })
       logForDebugging(
-        `Terminating turn: identical tool call repeated ${repetition.count} times (${repeatedToolNames.join(', ')})`,
+        `Terminating turn: tool-call loop repeated ${repetition.count} times ` +
+          `(period ${repetition.period}: ${repeatedToolNames.join(', ')})`,
         { level: 'warn' },
       )
       // Preserve the last real assistant message's usage/requestId so token
@@ -1607,7 +1609,7 @@ async function* queryLoop(
       yield {
         ...createAssistantMessage({
           content:
-            `Stopped: the same tool call (${repeatedToolNames.join(', ')}) was repeated ` +
+            `Stopped: the same tool-call pattern (${repeatedToolNames.join(', ')}) was repeated ` +
             `${repetition.count} times in a row with identical input and output. ` +
             `The turn was terminated to avoid a runaway loop.`,
           usage: lastAssistant?.message.usage as Parameters<
@@ -1807,9 +1809,9 @@ async function* queryLoop(
     const repetitionWarning = repetition.shouldWarn && !repetitionResetThisTurn
       ? createUserMessage({
           content:
-            `You have called the same tool ${repetition.count} times in a row with identical input and output. ` +
-            `This is almost certainly a loop. Do not repeat this call — change your approach ` +
-            `(different command or tool), or stop and report what you have found so far.`,
+            `You have repeated the same tool-call pattern ${repetition.count} times in a row ` +
+            `with identical input and output. This is almost certainly a loop. Do not repeat it — ` +
+            `change your approach (different command or tool), or stop and report what you have found so far.`,
           isMeta: true,
         })
       : null

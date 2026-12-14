@@ -229,7 +229,7 @@ ${sessionIds.map(id => `- ${id}`).join('\n')}`
         querySource: 'auto_dream',
         forkLabel: 'auto_dream',
         skipTranscript: true,
-        overrides: { abortController },
+        overrides: { abortController, requireCanUseTool: true },
         onMessage: makeDreamProgressWatcher(taskId, setAppState),
       })
 

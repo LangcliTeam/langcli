@@ -80,6 +80,25 @@ export function getLastCacheSafeParams(): CacheSafeParams | null {
   return lastCacheSafeParams
 }
 
+/**
+ * Hard safety cap for a forked agent when the caller doesn't set maxTurns.
+ * Forked agents inherit the parent conversation and can run unattended, so an
+ * unbounded loop is expensive. (Observed: session-memory forks re-executing
+ * the user's task for 200+ turns because they inherited the conversation and
+ * the permission restriction was bypassed by auto-approve rules.)
+ */
+export const DEFAULT_FORKED_AGENT_MAX_TURNS = 20
+
+export function getDefaultForkedAgentMaxTurns(): number {
+  const raw = Number.parseInt(
+    process.env.CLAUDE_CODE_FORKED_AGENT_MAX_TURNS ?? '',
+    10,
+  )
+  return Number.isInteger(raw) && raw > 0
+    ? raw
+    : DEFAULT_FORKED_AGENT_MAX_TURNS
+}
+
 export type ForkedAgentParams = {
   /** Messages to start the forked query loop with */
   promptMessages: Message[]
@@ -551,7 +570,7 @@ export async function runForkedAgent({
       toolUseContext: isolatedToolUseContext,
       querySource,
       maxOutputTokensOverride: maxOutputTokens,
-      maxTurns,
+      maxTurns: maxTurns ?? getDefaultForkedAgentMaxTurns(),
       skipCacheWrite,
     })) {
       // Extract real usage from message_delta stream events (final usage per API call)

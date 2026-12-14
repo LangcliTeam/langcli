@@ -1198,7 +1198,12 @@ async function streamCompactSummary({
           // Pass the compact context's abortController so user Esc aborts the
           // fork — same signal the streaming fallback uses at
           // `signal: context.abortController.signal` below.
-          overrides: { abortController: context.abortController },
+          overrides: {
+            abortController: context.abortController,
+            // Compaction must produce text only; enforce the deny-all even
+            // for tools the parent session auto-approved.
+            requireCanUseTool: true,
+          },
         })
         const assistantMsg = getLastAssistantMessage(result.messages)
         const assistantText = assistantMsg

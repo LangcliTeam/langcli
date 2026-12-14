@@ -324,6 +324,9 @@ export async function generateSuggestion(
     forkLabel: 'prompt_suggestion',
     overrides: {
       abortController,
+      // The deny-all canUseTool above is bypassed for auto-approved tools
+      // unless we force it to run for every call.
+      requireCanUseTool: true,
     },
     skipTranscript: true,
     skipCacheWrite: true,

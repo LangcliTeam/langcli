@@ -322,7 +322,16 @@ const extractSessionMemory = sequential(async function (
     canUseTool: createMemoryFileCanUseTool(memoryPath),
     querySource: 'session_memory',
     forkLabel: 'session_memory',
-    overrides: { readFileState: setupContext.readFileState },
+    // The fork inherits the whole conversation; with a weak model it may
+    // resume the user's work instead of updating notes. Bound it hard.
+    maxTurns: 5,
+    overrides: {
+      readFileState: setupContext.readFileState,
+      // Force the Edit-on-memory-file-only check for every tool, even ones
+      // the parent session auto-approved (e.g. Bash). Without this the
+      // restriction is bypassed and the fork can run real commands.
+      requireCanUseTool: true,
+    },
   })
 
   // Log extraction event for tracking frequency
@@ -430,7 +439,11 @@ export async function manuallyExtractSessionMemory(
       canUseTool: createMemoryFileCanUseTool(memoryPath),
       querySource: 'session_memory',
       forkLabel: 'session_memory_manual',
-      overrides: { readFileState: setupContext.readFileState },
+      maxTurns: 5,
+      overrides: {
+        readFileState: setupContext.readFileState,
+        requireCanUseTool: true,
+      },
     })
 
     // Log manual extraction event

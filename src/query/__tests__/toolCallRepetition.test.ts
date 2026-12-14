@@ -4,6 +4,8 @@ import {
   buildToolBatchSignature,
   collectToolResultContents,
   stableStringify,
+  TOOL_CYCLE_ABORT_CYCLES,
+  TOOL_CYCLE_WARN_CYCLES,
   TOOL_REPEAT_ABORT_THRESHOLD,
   TOOL_REPEAT_WARN_THRESHOLD,
   ToolCallRepetitionTracker,
@@ -119,6 +121,46 @@ describe('buildToolBatchSignature', () => {
       toolUse('call_1', 'Bash', { command: 'pwd' }),
     ])
     expect(a).not.toBe(b)
+  })
+
+  test('ignores pagination counter drift when output is identical', () => {
+    const make = (headLimit: number) =>
+      buildToolBatchSignature(
+        [
+          toolUse('call_1', 'Grep', {
+            pattern: 'export (async )?function',
+            path: '/repo/src',
+            head_limit: headLimit,
+          }),
+        ],
+        results('call_1', 'same matches'),
+      )
+    expect(make(51)).toBe(make(52))
+    expect(make(51)).toBe(make(80))
+  })
+
+  test('ignores numeric drift inside command strings when output is identical', () => {
+    const make = (range: string) =>
+      buildToolBatchSignature(
+        [toolUse('call_1', 'Bash', { command: `sed -n '${range}p' file` })],
+        results('call_1', 'same chunk'),
+      )
+    expect(make('1,50')).toBe(make('51,100'))
+  })
+
+  test('still detects output changes when inputs normalize to the same value', () => {
+    const make = (headLimit: number, output: string) =>
+      buildToolBatchSignature(
+        [
+          toolUse('call_1', 'Grep', {
+            pattern: 'x',
+            path: '/repo',
+            head_limit: headLimit,
+          }),
+        ],
+        results('call_1', output),
+      )
+    expect(make(10, 'a')).not.toBe(make(11, 'b'))
   })
 
   test('changes when the tool name changes (same input)', () => {
@@ -285,6 +327,65 @@ describe('ToolCallRepetitionTracker', () => {
     tracker.observe('sig')
     tracker.reset()
     expect(tracker.observe('sig').count).toBe(1)
+  })
+
+  test('detects a two-step cycle (A,B,A,B,...)', () => {
+    const tracker = new ToolCallRepetitionTracker()
+    let verdict = tracker.observe('A')
+    for (let cycle = 1; cycle < TOOL_CYCLE_WARN_CYCLES; cycle++) {
+      verdict = tracker.observe('B')
+      verdict = tracker.observe('A')
+    }
+    // Extra "B" so the tail is A,B repeated exactly 3 times.
+    verdict = tracker.observe('B')
+    expect(verdict.period).toBe(2)
+    expect(verdict.count).toBe(TOOL_CYCLE_WARN_CYCLES)
+    expect(verdict.shouldWarn).toBe(true)
+    expect(verdict.shouldAbort).toBe(false)
+
+    const abort = tracker.observe('A')
+    expect(abort.shouldAbort).toBe(false)
+    expect(tracker.observe('B').shouldAbort).toBe(true)
+    expect(tracker.observe('A').shouldAbort).toBe(true)
+  })
+
+  test('detects a three-step cycle (A,B,C,A,B,C,...)', () => {
+    const tracker = new ToolCallRepetitionTracker()
+    let verdict: ReturnType<typeof tracker.observe> | undefined
+    for (let cycle = 0; cycle < TOOL_CYCLE_ABORT_CYCLES; cycle++) {
+      for (const sig of ['A', 'B', 'C']) verdict = tracker.observe(sig)
+      if (cycle === TOOL_CYCLE_WARN_CYCLES - 1) {
+        expect(verdict!.shouldWarn).toBe(true)
+        expect(verdict!.period).toBe(3)
+      }
+    }
+    expect(verdict!.shouldAbort).toBe(true)
+    expect(verdict!.count).toBe(TOOL_CYCLE_ABORT_CYCLES)
+  })
+
+  test('a cycle re-arms the warning after it is broken', () => {
+    const tracker = new ToolCallRepetitionTracker()
+    for (const sig of ['A', 'B', 'A', 'B', 'A', 'B']) tracker.observe(sig)
+    // Break the cycle.
+    expect(tracker.observe('C').shouldWarn).toBe(false)
+    // A new cycle should warn again.
+    let warned = false
+    for (let i = 0; i < 6; i++) {
+      const v = tracker.observe(i % 2 === 0 ? 'A' : 'B')
+      warned = warned || v.shouldWarn
+    }
+    expect(warned).toBe(true)
+  })
+
+  test('reset() clears cycle history', () => {
+    const tracker = new ToolCallRepetitionTracker()
+    for (const sig of ['A', 'B', 'A', 'B', 'A', 'B']) tracker.observe(sig)
+    tracker.reset()
+    let warned = false
+    for (const sig of ['A', 'B', 'A', 'B', 'A', 'B']) {
+      warned = warned || tracker.observe(sig).shouldWarn
+    }
+    expect(warned).toBe(true)
   })
 
   test('an empty signature (no tools) resets tracking', () => {

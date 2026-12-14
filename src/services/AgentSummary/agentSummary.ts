@@ -114,7 +114,10 @@ export function startAgentSummarization(
         canUseTool,
         querySource: 'agent_summary',
         forkLabel: 'agent_summary',
-        overrides: { abortController: summaryAbortController },
+        overrides: {
+          abortController: summaryAbortController,
+          requireCanUseTool: true,
+        },
         skipTranscript: true,
       })
 

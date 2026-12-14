@@ -424,6 +424,8 @@ export function initExtractMemories(): void {
         // Well-behaved extractions complete in 2-4 turns (read → write).
         // A hard cap prevents verification rabbit-holes from burning turns.
         maxTurns: 5,
+        // Enforce the memory-dir restriction even for auto-approved tools.
+        overrides: { requireCanUseTool: true },
       })
 
       // Advance the cursor only after a successful run. If the agent errors

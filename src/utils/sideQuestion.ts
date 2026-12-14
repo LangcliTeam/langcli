@@ -91,6 +91,8 @@ ${question}`
     querySource: 'side_question',
     forkLabel: 'side_question',
     maxTurns: 1, // Single turn only - no tool use loops
+    // Enforce the deny-all even for tools the parent session auto-approved.
+    overrides: { requireCanUseTool: true },
     // No future request shares this suffix; skip writing cache entries.
     skipCacheWrite: true,
   })
