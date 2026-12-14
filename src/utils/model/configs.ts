@@ -20,8 +20,8 @@ export const CLAUDE_OPUS_CONFIG = CLAUDE_OPUS_5_CONFIG;
 export const GLM_5_3_CONFIG = 'glm-5.3' as const satisfies ModelConfig
 export const GLM_5_3_FLASH_CONFIG = 'glm-5.3-flash' as const satisfies ModelConfig
 
-export const GPT_5_6_CONFIG = 'gpt-5.6-sol' as const satisfies ModelConfig
-export const GPT_6_1_CONFIG = 'gpt-6.1-sol' as const satisfies ModelConfig
+export const GPT_63_ASTRA_CONFIG = 'gpt-6.3-astra' as const satisfies ModelConfig
+export const GPT_6_2_CONFIG = 'gpt-6.2-sol' as const satisfies ModelConfig
 
 export const MOONSHOT_KIMI_K3_1_CONFIG = 'kimi-k3.1-pro' as const satisfies ModelConfig
 
@@ -42,8 +42,8 @@ export const ALL_MODEL_CONFIGS = {
   claudeOpus5: CLAUDE_OPUS_5_CONFIG,
   glm53: GLM_5_3_CONFIG,
   glm53Flash: GLM_5_3_FLASH_CONFIG,
-  gpt56: GPT_5_6_CONFIG,
-  gpt61: GPT_6_1_CONFIG,
+  gpt63Astra: GPT_63_ASTRA_CONFIG,
+  gpt62Sol: GPT_6_2_CONFIG,
   moonshot31: MOONSHOT_KIMI_K3_1_CONFIG,
   ring261T: RING_2_6_1T_CONFIG,
   mimo26Pro: MIMO_2_6_PRO_CONFIG,

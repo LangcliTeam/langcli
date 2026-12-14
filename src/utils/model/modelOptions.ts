@@ -7,8 +7,8 @@ import {
   CLAUDE_OPUS_5_CONFIG,
   GLM_5_3_CONFIG,
   GLM_5_3_FLASH_CONFIG,
-  GPT_5_6_CONFIG,
-  GPT_6_1_CONFIG,
+  GPT_63_ASTRA_CONFIG,
+  GPT_6_2_CONFIG,
   MOONSHOT_KIMI_K3_1_CONFIG,
   RING_2_6_1T_CONFIG,
   MIMO_2_6_PRO_CONFIG,
@@ -109,21 +109,21 @@ function getGlm53FlashOption(): ModelOption {
   }
 }
 
-function getGpt56Option(): ModelOption {
+function getGpt63AstraOption(): ModelOption {
   return {
-    value: GPT_5_6_CONFIG,
-    label: 'GPT 5.6 Sol',
-    description: 'GPT 5.6 Sol · Openai model',
-    descriptionForModel: 'GPT 5.6 Sol · Openai model',
+    value: GPT_63_ASTRA_CONFIG,
+    label: 'GPT 6.3 Astra',
+    description: 'GPT 6.3 Astra · Openai flagship model',
+    descriptionForModel: 'GPT 6.3 Astra · Openai flagship model',
   }
 }
 
-function getGpt61Option(): ModelOption {
+function getGpt62Option(): ModelOption {
   return {
-    value: GPT_6_1_CONFIG,
-    label: 'GPT 6.1 Sol',
-    description: 'GPT 6.1 Sol · Openai flagship model',
-    descriptionForModel: 'GPT 6.1 Sol · Openai flagship model',
+    value: GPT_6_2_CONFIG,
+    label: 'GPT 6.2 Sol',
+    description: 'GPT 6.2 Sol · Openai model',
+    descriptionForModel: 'GPT 6.2 Sol · Openai model',
   }
 }
 
@@ -162,9 +162,9 @@ function getModelOptionsBase(): ModelOption[] {
     getGlm53Option(),
     getGlm53FlashOption(),
     getClaudeOpus5Option(),
+    getGpt63AstraOption(),
+    getGpt62Option(),
     getMoonshotK31Option(),
-    getGpt56Option(),
-    getGpt61Option(),
     getMiniMaxOption(),
     getMimo26ProOption(),
     getMimo26FlashOption(),

@@ -13,8 +13,8 @@ import {
   CLAUDE_OPUS_5_CONFIG,
   GLM_5_3_CONFIG,
   GLM_5_3_FLASH_CONFIG,
-  GPT_5_6_CONFIG,
-  GPT_6_1_CONFIG,
+  GPT_63_ASTRA_CONFIG,
+  GPT_6_2_CONFIG,
   MOONSHOT_KIMI_K3_1_CONFIG,
   RING_2_6_1T_CONFIG,
   MIMO_2_6_PRO_CONFIG,
@@ -216,11 +216,11 @@ export function getPublicModelDisplayName(model: ModelName): string | null {
   if (model === 'glm-5.3-flash') {
     return 'GLM 5.3 flash'
   }
-  if (model === 'gpt-5.6-sol') {
-    return 'GPT 5.6 Sol'
+  if (model === 'gpt-6.3-astra') {
+    return 'GPT 6.3 Astra'
   }
-  if (model === 'gpt-6.1-sol') {
-    return 'GPT 6.1 Sol'
+  if (model === 'gpt-6.2-sol') {
+    return 'GPT 6.2 Sol'
   }
   if (model === 'kimi-k3.1-pro') {
     return 'Kimi K3.1 Pro'
@@ -286,11 +286,11 @@ export function parseUserSpecifiedModel(
   if (modelInputTrimmed === 'glm-5.3-flash') {
     return GLM_5_3_FLASH_CONFIG
   }
-  if (modelInputTrimmed === 'gpt-5.6-sol') {
-    return GPT_5_6_CONFIG
+  if (modelInputTrimmed === 'gpt-6.3-astra') {
+    return GPT_63_ASTRA_CONFIG
   }
-  if (modelInputTrimmed === 'gpt-6.1-sol') {
-    return GPT_6_1_CONFIG
+  if (modelInputTrimmed === 'gpt-6.2-sol') {
+    return GPT_6_2_CONFIG
   }
   if (modelInputTrimmed === 'kimi-k3.1-pro') {
     return MOONSHOT_KIMI_K3_1_CONFIG
