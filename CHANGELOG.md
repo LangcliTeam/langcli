@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.59
+
+- Fixed subagents dead loop v2
+
 ## 0.1.58
 
 - Fixed subagents dead loop 
