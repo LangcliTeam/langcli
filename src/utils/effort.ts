@@ -72,17 +72,23 @@ export function modelSupportsMaxEffort(model: string): boolean {
     return supported3P
   }
   // Support DeepSeek V4 Pro specifically (Anthropic-compatible API)
-  if (model.toLowerCase().includes('deepseek-flash') || model.toLowerCase().includes('deepseek-v4-pro')) {
+  if (model.toLowerCase().includes('deepseek-')) {
     return true
   }
-  if (model.toLowerCase().includes('glm-5.3') || model.toLowerCase().includes('glm-5.3-flash')) {
+  if (model.toLowerCase().includes('glm')) {
     return true
   }
   // gpt-6.3-astra/6.2 Sol supports max reasoning effort.
   if (model.toLowerCase().includes('gpt-6.3-astra') || model.toLowerCase().includes('gpt-6.2-sol')) {
     return true
   }
-  if (model.toLowerCase().includes('kimi-k3.1-pro')) {
+  if (model.toLowerCase().includes('kimi')) {
+    return true
+  }
+  if (model.toLowerCase().includes('mimo-')) {
+    return true
+  }
+  if (model.toLowerCase().includes('qwen-')) {
     return true
   }
   if (
@@ -110,11 +116,11 @@ export function modelSupportsXhighEffort(model: string): boolean {
   // GLM-5.3, GPT-5.6 Sol, GPT-6.1 sol, and Ring-2.6-1T support xhigh effort.
   const lower = model.toLowerCase()
   if (
-    lower.includes('glm-5.3') ||
-    lower.includes('glm-5.3-flash') ||
+    lower.includes('glm') ||
     lower.includes('gpt-6.3-astra') ||
     lower.includes('gpt-6.2-sol') ||
-    lower.includes('ring-2.6-1t')
+    lower.includes('ring-2.6-1t') || 
+    lower.includes('mimo') 
   ) {
     return true
   }

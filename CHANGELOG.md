@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.60
+
+- Fixed reasoning effort for custom models
+
 ## 0.1.59
 
 - Fixed subagents dead loop v2
