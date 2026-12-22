@@ -12,6 +12,7 @@ import {
   getEffortEnvOverride,
   getEffortValueDescription,
   isEffortLevel,
+  resolveAppliedEffort,
   toPersistableEffort,
 } from '../../utils/effort.js'
 import { updateSettingsForSource } from '../../utils/settings/settings.js'
@@ -77,9 +78,12 @@ export function showCurrentEffort(
     const level = getDisplayedEffortLevel(model, appStateEffort)
     return { message: `Effort level: auto (currently ${level})` }
   }
-  const description = getEffortValueDescription(effectiveValue)
+  // Report the effort actually sent to the API (max/xhigh downgrade when the
+  // current model doesn't support them).
+  const appliedValue = resolveAppliedEffort(model, appStateEffort) ?? effectiveValue
+  const description = getEffortValueDescription(appliedValue)
   return {
-    message: `Current effort level: ${effectiveValue} (${description})`,
+    message: `Current effort level: ${appliedValue} (${description})`,
   }
 }
 

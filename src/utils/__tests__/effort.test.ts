@@ -1,23 +1,45 @@
-import { describe, expect, test, beforeEach, afterEach, mock } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach, afterAll, mock } from "bun:test";
 
-// Mock heavy dependencies to avoid import chain issues
+// Mock heavy dependencies to avoid import chain issues.
+// bun:test mock.module is process-global, so preserve the real exports and
+// restore them in afterAll to avoid breaking sibling test files.
+const originalThinking = { ...(await import("src/utils/thinking.js")) };
+const originalSettings = { ...(await import("src/utils/settings/settings.js")) };
+const originalAuth = { ...(await import("src/utils/auth.js")) };
+const originalGrowthbook = { ...(await import("src/services/analytics/growthbook.js")) };
+const originalModelSupportOverrides = { ...(await import("src/utils/model/modelSupportOverrides.js")) };
+
+let mockInitialSettings: Record<string, unknown> = {};
 mock.module("src/utils/thinking.js", () => ({
+  ...originalThinking,
   isUltrathinkEnabled: () => false,
 }));
 mock.module("src/utils/settings/settings.js", () => ({
-  getInitialSettings: () => ({}),
+  ...originalSettings,
+  getInitialSettings: () => mockInitialSettings,
 }));
 mock.module("src/utils/auth.js", () => ({
+  ...originalAuth,
   isProSubscriber: () => false,
   isMaxSubscriber: () => false,
   isTeamSubscriber: () => false,
 }));
 mock.module("src/services/analytics/growthbook.js", () => ({
+  ...originalGrowthbook,
   getFeatureValue_CACHED_MAY_BE_STALE: () => null,
 }));
 mock.module("src/utils/model/modelSupportOverrides.js", () => ({
+  ...originalModelSupportOverrides,
   get3PModelCapabilityOverride: () => undefined,
 }));
+
+afterAll(() => {
+  mock.module("src/utils/thinking.js", () => originalThinking);
+  mock.module("src/utils/settings/settings.js", () => originalSettings);
+  mock.module("src/utils/auth.js", () => originalAuth);
+  mock.module("src/services/analytics/growthbook.js", () => originalGrowthbook);
+  mock.module("src/utils/model/modelSupportOverrides.js", () => originalModelSupportOverrides);
+});
 
 const {
   isEffortLevel,
@@ -25,6 +47,8 @@ const {
   isValidNumericEffort,
   convertEffortValueToLevel,
   getEffortLevelDescription,
+  getInitialEffortSetting,
+  toPersistableEffort,
   resolvePickerEffortPersistence,
   EFFORT_LEVELS,
 } = await import("src/utils/effort.js");
@@ -32,8 +56,8 @@ const {
 // ─── EFFORT_LEVELS constant ────────────────────────────────────────────
 
 describe("EFFORT_LEVELS", () => {
-  test("contains the four canonical levels", () => {
-    expect(EFFORT_LEVELS).toEqual(["low", "medium", "high", "max"]);
+  test("contains the five canonical levels", () => {
+    expect(EFFORT_LEVELS).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 });
 
@@ -222,6 +246,60 @@ describe("getEffortLevelDescription", () => {
   test("returns description for 'max'", () => {
     const desc = getEffortLevelDescription("max");
     expect(desc).toContain("Maximum");
+  });
+});
+
+// ─── toPersistableEffort ───────────────────────────────────────────────
+
+describe("toPersistableEffort", () => {
+  let savedUserType: string | undefined;
+
+  beforeEach(() => {
+    savedUserType = process.env.USER_TYPE;
+    delete process.env.USER_TYPE;
+  });
+
+  afterEach(() => {
+    if (savedUserType === undefined) {
+      delete process.env.USER_TYPE;
+    } else {
+      process.env.USER_TYPE = savedUserType;
+    }
+  });
+
+  test("persists string levels including max for external builds", () => {
+    expect(toPersistableEffort("low")).toBe("low");
+    expect(toPersistableEffort("medium")).toBe("medium");
+    expect(toPersistableEffort("high")).toBe("high");
+    expect(toPersistableEffort("xhigh")).toBe("xhigh");
+    expect(toPersistableEffort("max")).toBe("max");
+  });
+
+  test("persists max for ant builds", () => {
+    process.env.USER_TYPE = "ant";
+    expect(toPersistableEffort("max")).toBe("max");
+  });
+
+  test("does not persist numeric or undefined values", () => {
+    expect(toPersistableEffort(90)).toBeUndefined();
+    expect(toPersistableEffort(undefined)).toBeUndefined();
+  });
+});
+
+// ─── getInitialEffortSetting ───────────────────────────────────────────
+
+describe("getInitialEffortSetting", () => {
+  afterEach(() => {
+    mockInitialSettings = {};
+  });
+
+  test("restores persisted max effort", () => {
+    mockInitialSettings = { effortLevel: "max" };
+    expect(getInitialEffortSetting()).toBe("max");
+  });
+
+  test("returns undefined when no effort is persisted", () => {
+    expect(getInitialEffortSetting()).toBeUndefined();
   });
 });
 

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, afterAll } from "bun:test";
 import {
   SettingsSchema,
   EnvironmentVariablesSchema,
@@ -26,6 +26,18 @@ import {
   validateSettingsFileContent,
 } from "../validation";
 
+// Ensure the lazy SettingsSchema singleton is built as an external build,
+// regardless of the environment running the tests.
+const savedUserType = process.env.USER_TYPE;
+delete process.env.USER_TYPE;
+afterAll(() => {
+  if (savedUserType === undefined) {
+    delete process.env.USER_TYPE;
+  } else {
+    process.env.USER_TYPE = savedUserType;
+  }
+});
+
 // ─── Settings Schema Validation ──────────────────────────────────────────
 
 describe("SettingsSchema", () => {
@@ -37,6 +49,20 @@ describe("SettingsSchema", () => {
   test("accepts model string", () => {
     const result = SettingsSchema().safeParse({ model: "sonnet" });
     expect(result.success).toBe(true);
+  });
+
+  test("accepts effortLevel max in external builds", () => {
+    const maxResult = SettingsSchema().safeParse({ effortLevel: "max" });
+    expect(maxResult.success).toBe(true);
+    if (maxResult.success) {
+      expect(maxResult.data.effortLevel).toBe("max");
+    }
+
+    const invalidResult = SettingsSchema().safeParse({ effortLevel: "extreme" });
+    expect(invalidResult.success).toBe(true);
+    if (invalidResult.success) {
+      expect(invalidResult.data.effortLevel).toBeUndefined();
+    }
   });
 
   test("accepts permissions block with allow rules", () => {

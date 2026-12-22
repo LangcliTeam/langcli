@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.61
+
+- Restore effort level for custom models when langcli restarted
+
 ## 0.1.60
 
 - Fixed reasoning effort for custom models

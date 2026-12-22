@@ -21,6 +21,7 @@ import {
   getDefaultEffortForModel,
   modelSupportsEffort,
   modelSupportsMaxEffort,
+  resolveAppliedEffort,
   resolvePickerEffortPersistence,
   toPersistableEffort,
 } from '../utils/effort.js'
@@ -195,23 +196,36 @@ export function ModelPicker({
       // global ~/.claude/settings.json), and NOT AppState.effortValue (which
       // includes session-ephemeral sources like --effort CLI flag).
       // See resolvePickerEffortPersistence JSDoc.
+      const priorPersisted = getSettingsForSource('userSettings')?.effortLevel
+      const modelDefault = getDefaultEffortLevelForOption(value)
       const effortLevel = resolvePickerEffortPersistence(
         effort,
-        getDefaultEffortLevelForOption(value),
-        getSettingsForSource('userSettings')?.effortLevel,
+        modelDefault,
+        priorPersisted,
         hasToggledEffort,
       )
-      const persistable = toPersistableEffort(effortLevel)
-      if (persistable !== undefined) {
-        updateSettingsForSource('userSettings', { effortLevel: persistable })
+      // Only persist an effort the user explicitly chose in the picker —
+      // never rewrite an existing userSettings value or promote session-only
+      // values (--effort CLI flag, project/policy settings) into userSettings.
+      if (hasToggledEffort) {
+        const persistable = toPersistableEffort(effort)
+        if (persistable !== undefined) {
+          updateSettingsForSource('userSettings', { effortLevel: persistable })
+        }
       }
       setAppState(prev => ({ ...prev, effortValue: effortLevel }))
     }
 
     const selectedModel = resolveOptionModel(value)
+    const appliedEffort = selectedModel
+      ? resolveAppliedEffort(selectedModel, effort)
+      : undefined
     const selectedEffort =
-      hasToggledEffort && selectedModel && modelSupportsEffort(selectedModel)
-        ? effort
+      hasToggledEffort &&
+      selectedModel &&
+      modelSupportsEffort(selectedModel) &&
+      appliedEffort !== undefined
+        ? convertEffortValueToLevel(appliedEffort)
         : undefined
     if (value === NO_PREFERENCE) {
       onSelect(null, selectedEffort)
