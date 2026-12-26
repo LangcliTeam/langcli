@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo } from 'react'
 import type { CommandResultDisplay } from '../../commands.js'
-import { ClaudeAuthProvider } from '../../services/mcp/auth.js'
+import {
+  ClaudeAuthProvider,
+  hasMcpOAuthEntry,
+} from '../../services/mcp/auth.js'
+import { isKnownNoAuthBuiltinMcpServer } from '../../services/mcp/noAuthBuiltins.js'
 import type {
   McpClaudeAIProxyServerConfig,
   McpHTTPServerConfig,
@@ -61,25 +65,34 @@ export function MCPSettings({ onComplete }: Props): React.ReactNode {
           const isHTTP = client.config.type === 'http'
           const isClaudeAIProxy = client.config.type === 'claudeai-proxy'
           let isAuthenticated: boolean | undefined = undefined
+          let hasStoredAuthState = false
 
           if (isSSE || isHTTP) {
-            const authProvider = new ClaudeAuthProvider(
-              client.name,
-              client.config as McpSSEServerConfig | McpHTTPServerConfig,
-            )
-            const tokens = await authProvider.tokens()
-            // Server is authenticated if:
-            // 1. It has OAuth tokens, OR
-            // 2. It's connected via session auth (has session token and is connected), OR
-            // 3. It's connected and has tools (meaning it's working, regardless of auth method)
-            const hasSessionAuth =
-              getSessionIngressAuthToken() !== null &&
-              client.type === 'connected'
-            const hasToolsAndConnected =
-              client.type === 'connected' &&
-              filterToolsByServer(mcp.tools, client.name).length > 0
-            isAuthenticated =
-              Boolean(tokens) || hasSessionAuth || hasToolsAndConnected
+            const remoteConfig = client.config as
+              | McpSSEServerConfig
+              | McpHTTPServerConfig
+            hasStoredAuthState = hasMcpOAuthEntry(client.name, remoteConfig)
+            if (isKnownNoAuthBuiltinMcpServer(client.name, client.config.type)) {
+              isAuthenticated = false
+            } else {
+              const authProvider = new ClaudeAuthProvider(
+                client.name,
+                remoteConfig,
+              )
+              const tokens = await authProvider.tokens()
+              // Server is authenticated if:
+              // 1. It has OAuth tokens, OR
+              // 2. It's connected via session auth (has session token and is connected), OR
+              // 3. It's connected and has tools (meaning it's working, regardless of auth method)
+              const hasSessionAuth =
+                getSessionIngressAuthToken() !== null &&
+                client.type === 'connected'
+              const hasToolsAndConnected =
+                client.type === 'connected' &&
+                filterToolsByServer(mcp.tools, client.name).length > 0
+              isAuthenticated =
+                Boolean(tokens) || hasSessionAuth || hasToolsAndConnected
+            }
           }
 
           const baseInfo = {
@@ -100,6 +113,7 @@ export function MCPSettings({ onComplete }: Props): React.ReactNode {
               ...baseInfo,
               transport: 'sse' as const,
               isAuthenticated,
+              hasStoredAuthState,
               config: client.config as McpSSEServerConfig,
             }
           } else if (isHTTP) {
@@ -107,6 +121,7 @@ export function MCPSettings({ onComplete }: Props): React.ReactNode {
               ...baseInfo,
               transport: 'http' as const,
               isAuthenticated,
+              hasStoredAuthState,
               config: client.config as McpHTTPServerConfig,
             }
           } else {

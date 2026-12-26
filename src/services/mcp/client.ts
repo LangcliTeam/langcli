@@ -128,12 +128,14 @@ import { clearKeychainCache } from '../../utils/secureStorage/macOsKeychainHelpe
 import { sleep } from '../../utils/sleep.js'
 import {
   ClaudeAuthProvider,
+  clearStaleMcpOAuthDiscovery,
   hasMcpDiscoveryButNoToken,
   wrapFetchWithStepUpDetection,
 } from './auth.js'
 import { markClaudeAiMcpConnected } from './claudeai.js'
 import { getAllMcpConfigs, isMcpServerDisabled } from './config.js'
 import { getMcpServerHeaders } from './headersHelper.js'
+import { isKnownNoAuthBuiltinMcpServer } from './noAuthBuiltins.js'
 import { SdkControlClientTransport } from './SdkControlTransport.js'
 import type {
   ConnectedMCPServer,
@@ -306,6 +308,23 @@ function setMcpAuthCacheEntry(serverId: string): void {
     })
     .catch(() => {
       // Best-effort cache write
+    })
+}
+
+export function removeMcpAuthCacheEntry(serverId: string): void {
+  writeChain = writeChain
+    .then(async () => {
+      const cache = await getMcpAuthCache()
+      if (!(serverId in cache)) {
+        return
+      }
+      delete cache[serverId]
+      const cachePath = getMcpAuthCachePath()
+      await writeFile(cachePath, jsonStringify(cache))
+      authCachePromise = null
+    })
+    .catch(() => {
+      // Best-effort cache cleanup
     })
 }
 
@@ -799,8 +818,14 @@ export const connectToServer = memoize(
           })}`,
         )
 
-        // Create an auth provider for this server
-        const authProvider = new ClaudeAuthProvider(name, serverRef)
+        // Skip OAuth completely for built-in no-auth local HTTP MCP servers (e.g. mcp-chrome).
+        const isNoAuthBuiltin = isKnownNoAuthBuiltinMcpServer(
+          name,
+          serverRef.type,
+        )
+        const authProvider = isNoAuthBuiltin
+          ? undefined
+          : new ClaudeAuthProvider(name, serverRef)
 
         // Get combined headers (static + dynamic)
         const combinedHeaders = await getMcpServerHeaders(name, serverRef)
@@ -810,7 +835,9 @@ export const connectToServer = memoize(
         // session ingress token (SDK merges requestInit AFTER authProvider).
         // CCR proxy URLs (ccr_shttp_mcp) have no stored OAuth, so they still
         // get the ingress token. See PR #24454 discussion.
-        const hasOAuthTokens = !!(await authProvider.tokens())
+        const hasOAuthTokens = authProvider
+          ? !!(await authProvider.tokens())
+          : false
 
         // Use the auth provider with StreamableHTTPClientTransport
         const proxyOptions = getProxyFetchOptions()
@@ -820,19 +847,22 @@ export const connectToServer = memoize(
         )
 
         const transportOptions: StreamableHTTPClientTransportOptions = {
-          authProvider,
+          ...(authProvider ? { authProvider } : {}),
           // Use fresh timeout per request to avoid stale AbortSignal bug.
           // Step-up detection wraps innermost so the 403 is seen before the
           // SDK's handler calls auth() → tokens().
           fetch: wrapFetchWithTimeout(
-            wrapFetchWithStepUpDetection(createFetchWithInit(), authProvider),
+            authProvider
+              ? wrapFetchWithStepUpDetection(createFetchWithInit(), authProvider)
+              : createFetchWithInit(),
           ),
           requestInit: {
             ...proxyOptions,
             headers: {
               'User-Agent': getMCPUserAgent(),
               ...(sessionIngressToken &&
-                !hasOAuthTokens && {
+                !hasOAuthTokens &&
+                !isNoAuthBuiltin && {
                   Authorization: `Bearer ${sessionIngressToken}`,
                 }),
               ...combinedHeaders,
@@ -1445,7 +1475,7 @@ export const connectToServer = memoize(
               }
 
               // Wait for graceful shutdown with rapid escalation (total 500ms to keep CLI responsive)
-              await new Promise<void>(async resolve => {
+              await new Promise<void>(resolve => {
                 let resolved = false
 
                 // Set up a timer to check if process still exists
@@ -1478,57 +1508,32 @@ export const connectToServer = memoize(
                   }
                 }, 600)
 
-                try {
-                  // Wait 100ms for SIGINT to work (usually much faster)
-                  await sleep(100)
-
-                  if (!resolved) {
-                    // Check if process still exists
-                    try {
-                      process.kill(childPid, 0)
-                      // Process still exists, SIGINT failed, try SIGTERM
-                      logMCPDebug(
-                        name,
-                        'SIGINT failed, sending SIGTERM to MCP server process',
-                      )
-                      try {
-                        process.kill(childPid, 'SIGTERM')
-                      } catch (termError) {
-                        logMCPDebug(name, `Error sending SIGTERM: ${termError}`)
-                        resolved = true
-                        clearInterval(checkInterval)
-                        clearTimeout(failsafeTimeout)
-                        resolve()
-                        return
-                      }
-                    } catch {
-                      // Process already exited
-                      resolved = true
-                      clearInterval(checkInterval)
-                      clearTimeout(failsafeTimeout)
-                      resolve()
-                      return
-                    }
-
-                    // Wait 400ms for SIGTERM to work (slower than SIGINT, often used for cleanup)
-                    await sleep(400)
+                void (async () => {
+                  try {
+                    // Wait 100ms for SIGINT to work (usually much faster)
+                    await sleep(100)
 
                     if (!resolved) {
                       // Check if process still exists
                       try {
                         process.kill(childPid, 0)
-                        // Process still exists, SIGTERM failed, force kill with SIGKILL
+                        // Process still exists, SIGINT failed, try SIGTERM
                         logMCPDebug(
                           name,
-                          'SIGTERM failed, sending SIGKILL to MCP server process',
+                          'SIGINT failed, sending SIGTERM to MCP server process',
                         )
                         try {
-                          process.kill(childPid, 'SIGKILL')
-                        } catch (killError) {
+                          process.kill(childPid, 'SIGTERM')
+                        } catch (termError) {
                           logMCPDebug(
                             name,
-                            `Error sending SIGKILL: ${killError}`,
+                            `Error sending SIGTERM: ${termError}`,
                           )
+                          resolved = true
+                          clearInterval(checkInterval)
+                          clearTimeout(failsafeTimeout)
+                          resolve()
+                          return
                         }
                       } catch {
                         // Process already exited
@@ -1536,26 +1541,56 @@ export const connectToServer = memoize(
                         clearInterval(checkInterval)
                         clearTimeout(failsafeTimeout)
                         resolve()
+                        return
+                      }
+
+                      // Wait 400ms for SIGTERM to work (slower than SIGINT, often used for cleanup)
+                      await sleep(400)
+
+                      if (!resolved) {
+                        // Check if process still exists
+                        try {
+                          process.kill(childPid, 0)
+                          // Process still exists, SIGTERM failed, force kill with SIGKILL
+                          logMCPDebug(
+                            name,
+                            'SIGTERM failed, sending SIGKILL to MCP server process',
+                          )
+                          try {
+                            process.kill(childPid, 'SIGKILL')
+                          } catch (killError) {
+                            logMCPDebug(
+                              name,
+                              `Error sending SIGKILL: ${killError}`,
+                            )
+                          }
+                        } catch {
+                          // Process already exited
+                          resolved = true
+                          clearInterval(checkInterval)
+                          clearTimeout(failsafeTimeout)
+                          resolve()
+                        }
                       }
                     }
-                  }
 
-                  // Final timeout - always resolve after 500ms max (total cleanup time)
-                  if (!resolved) {
-                    resolved = true
-                    clearInterval(checkInterval)
-                    clearTimeout(failsafeTimeout)
-                    resolve()
+                    // Final timeout - always resolve after 500ms max (total cleanup time)
+                    if (!resolved) {
+                      resolved = true
+                      clearInterval(checkInterval)
+                      clearTimeout(failsafeTimeout)
+                      resolve()
+                    }
+                  } catch {
+                    // Handle any errors in the escalation sequence
+                    if (!resolved) {
+                      resolved = true
+                      clearInterval(checkInterval)
+                      clearTimeout(failsafeTimeout)
+                      resolve()
+                    }
                   }
-                } catch {
-                  // Handle any errors in the escalation sequence
-                  if (!resolved) {
-                    resolved = true
-                    clearInterval(checkInterval)
-                    clearTimeout(failsafeTimeout)
-                    resolve()
-                  }
-                }
+                })()
               })
             }
           } catch (processError) {
@@ -2166,6 +2201,9 @@ export async function reconnectMcpServerImpl(
 
     if (config.type === 'claudeai-proxy') {
       markClaudeAiMcpConnected(name)
+    } else if (config.type === 'http' || config.type === 'sse') {
+      removeMcpAuthCacheEntry(name)
+      clearStaleMcpOAuthDiscovery(name, config, { preserveClientId: true })
     }
 
     const supportsResources = !!client.capabilities?.resources
@@ -2307,6 +2345,7 @@ export async function getMcpToolsCommandsAndResources(
       // Each probe is a network round-trip for connect-401 plus OAuth
       // discovery, and print mode awaits the whole batch (main.tsx:3503).
       if (
+        !isKnownNoAuthBuiltinMcpServer(name, config.type) &&
         (config.type === 'claudeai-proxy' ||
           config.type === 'http' ||
           config.type === 'sse') &&
@@ -2339,6 +2378,9 @@ export async function getMcpToolsCommandsAndResources(
 
       if (config.type === 'claudeai-proxy') {
         markClaudeAiMcpConnected(name)
+      } else if (config.type === 'http' || config.type === 'sse') {
+        removeMcpAuthCacheEntry(name)
+        clearStaleMcpOAuthDiscovery(name, config, { preserveClientId: true })
       }
 
       const supportsResources = !!client.capabilities?.resources

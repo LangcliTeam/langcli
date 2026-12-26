@@ -340,9 +340,49 @@ export function getServerKey(
   return `${serverName}|${hash}`
 }
 
+export function hasRealOAuthDiscoveryMetadata(
+  state: OAuthDiscoveryState,
+): boolean {
+  return Boolean(
+    state.authorizationServerMetadata ||
+      state.resourceMetadata ||
+      state.resourceMetadataUrl,
+  )
+}
+
+export function hasMcpOAuthEntry(
+  serverName: string,
+  serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
+): boolean {
+  const serverKey = getServerKey(serverName, serverConfig)
+  return getSecureStorage().read()?.mcpOAuth?.[serverKey] !== undefined
+}
+
 /**
- * True when we have probed this server before (OAuth discovery state is
- * stored) but hold no credentials to try. A connection attempt in this
+ * Removes an empty mcpOAuth entry (discovery/client metadata with no access or
+ * refresh token) so a failed discovery/registration probe cannot permanently
+ * wedge the server into cached needs-auth.
+ */
+export function clearStaleMcpOAuthDiscovery(
+  serverName: string,
+  serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
+  options?: { preserveClientId?: boolean },
+): boolean {
+  const serverKey = getServerKey(serverName, serverConfig)
+  const entry = getSecureStorage().read()?.mcpOAuth?.[serverKey]
+  if (!entry || entry.accessToken || entry.refreshToken) {
+    return false
+  }
+  if (options?.preserveClientId && entry.clientId) {
+    return false
+  }
+  clearServerTokensFromLocalStorage(serverName, serverConfig)
+  return true
+}
+
+/**
+ * True when we have probed this server before (confirmed OAuth discovery state
+ * is stored) but hold no credentials to try. A connection attempt in this
  * state is guaranteed to 401 — the only way out is the user running
  * /mcp to authenticate.
  */
@@ -359,7 +399,14 @@ export function hasMcpDiscoveryButNoToken(
   }
   const serverKey = getServerKey(serverName, serverConfig)
   const entry = getSecureStorage().read()?.mcpOAuth?.[serverKey]
-  return entry !== undefined && !entry.accessToken && !entry.refreshToken
+  if (!entry || entry.accessToken || entry.refreshToken) {
+    return false
+  }
+  const discovery = entry.discoveryState
+  return Boolean(
+    discovery?.authorizationServerUrl &&
+      (discovery.confirmed || discovery.resourceMetadataUrl),
+  )
 }
 
 /**
@@ -606,6 +653,9 @@ export async function revokeServerTokens(
                     tokenData.discoveryState.authorizationServerUrl,
                   resourceMetadataUrl:
                     tokenData.discoveryState.resourceMetadataUrl,
+                  ...(tokenData.discoveryState.confirmed
+                    ? { confirmed: true }
+                    : {}),
                 },
               }
             : {}),
@@ -1318,6 +1368,10 @@ export async function performMCPOAuthFlow(
       }
     }
 
+    if (reason === 'sdk_auth_failed') {
+      clearStaleMcpOAuthDiscovery(serverName, serverConfig)
+    }
+
     logEvent('tengu_mcp_oauth_flow_error', {
       flowAttemptId:
         flowAttemptId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1998,6 +2052,26 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
     const storage = getSecureStorage()
     const existingData = storage.read() || {}
     const serverKey = getServerKey(this.serverName, this.serverConfig)
+    const existingEntry = existingData.mcpOAuth?.[serverKey]
+    const hasMetadata = hasRealOAuthDiscoveryMetadata(state)
+
+    // Don't persist the SDK's blind origin fallback (when neither RFC 9728 nor
+    // RFC 8414/OIDC discovery succeeded) for a server with no stored auth
+    // credentials. Otherwise a failed Authenticate click against an offline or
+    // non-OAuth HTTP server (such as mcp-chrome) leaves an empty mcpOAuth entry
+    // that permanently short-circuits future connections into needs-auth.
+    if (
+      !hasMetadata &&
+      !existingEntry?.accessToken &&
+      !existingEntry?.refreshToken &&
+      !existingEntry?.clientId
+    ) {
+      logMCPDebug(
+        this.serverName,
+        `Skipping unverified fallback discovery state (authServer: ${state.authorizationServerUrl})`,
+      )
+      return
+    }
 
     logMCPDebug(
       this.serverName,
@@ -2018,14 +2092,15 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       mcpOAuth: {
         ...existingData.mcpOAuth,
         [serverKey]: {
-          ...existingData.mcpOAuth?.[serverKey],
+          ...existingEntry,
           serverName: this.serverName,
           serverUrl: this.serverConfig.url,
-          accessToken: existingData.mcpOAuth?.[serverKey]?.accessToken || '',
-          expiresAt: existingData.mcpOAuth?.[serverKey]?.expiresAt || 0,
+          accessToken: existingEntry?.accessToken || '',
+          expiresAt: existingEntry?.expiresAt || 0,
           discoveryState: {
             authorizationServerUrl: state.authorizationServerUrl,
             resourceMetadataUrl: state.resourceMetadataUrl,
+            ...(hasMetadata ? { confirmed: true } : {}),
           },
         },
       },

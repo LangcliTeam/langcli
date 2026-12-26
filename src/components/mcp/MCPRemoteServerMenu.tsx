@@ -18,6 +18,7 @@ import {
   revokeServerTokens,
 } from '../../services/mcp/auth.js'
 import { clearServerCache } from '../../services/mcp/client.js'
+import { isKnownNoAuthBuiltinMcpServer } from '../../services/mcp/noAuthBuiltins.js'
 import {
   useMcpReconnect,
   useMcpToggleEnabled,
@@ -51,6 +52,7 @@ import {
   handleReconnectError,
   handleReconnectResult,
 } from './utils/reconnectHelpers.js'
+import { buildRemoteServerMenuOptions } from './utils/remoteServerMenuOptions.js'
 
 type Props = {
   server: SSEServerInfo | HTTPServerInfo | ClaudeAIServerInfo
@@ -661,75 +663,19 @@ export function MCPRemoteServerMenu({
     )
   }
 
-  const menuOptions = []
+  const isKnownNoAuthBuiltin = isKnownNoAuthBuiltinMcpServer(
+    server.name,
+    server.config.type,
+  )
 
-  // If server is disabled, show Enable first as the primary action
-  if (server.client.type === 'disabled') {
-    menuOptions.push({
-      label: 'Enable',
-      value: 'toggle-enabled',
-    })
-  }
-
-  if (server.client.type === 'connected' && serverToolsCount > 0) {
-    menuOptions.push({
-      label: 'View tools',
-      value: 'tools',
-    })
-  }
-
-  if (server.config.type === 'claudeai-proxy') {
-    if (server.client.type === 'connected') {
-      menuOptions.push({
-        label: 'Clear authentication',
-        value: 'claudeai-clear-auth',
-      })
-    } else if (server.client.type !== 'disabled') {
-      menuOptions.push({
-        label: 'Authenticate',
-        value: 'claudeai-auth',
-      })
-    }
-  } else {
-    if (isEffectivelyAuthenticated) {
-      menuOptions.push({
-        label: 'Re-authenticate',
-        value: 'reauth',
-      })
-      menuOptions.push({
-        label: 'Clear authentication',
-        value: 'clear-auth',
-      })
-    }
-
-    if (!isEffectivelyAuthenticated) {
-      menuOptions.push({
-        label: 'Authenticate',
-        value: 'auth',
-      })
-    }
-  }
-
-  if (server.client.type !== 'disabled') {
-    if (server.client.type !== 'needs-auth') {
-      menuOptions.push({
-        label: 'Reconnect',
-        value: 'reconnectMcpServer',
-      })
-    }
-    menuOptions.push({
-      label: 'Disable',
-      value: 'toggle-enabled',
-    })
-  }
-
-  // If there are no other options, add a back option so Select handles escape
-  if (menuOptions.length === 0) {
-    menuOptions.push({
-      label: 'Back',
-      value: 'back',
-    })
-  }
+  const menuOptions = buildRemoteServerMenuOptions({
+    serverName: server.name,
+    configType: server.config.type,
+    clientType: server.client.type,
+    serverToolsCount,
+    isEffectivelyAuthenticated,
+    hasStoredAuthState: Boolean(server.hasStoredAuthState),
+  })
 
   return (
     <Box flexDirection="column">
@@ -764,7 +710,7 @@ export function MCPRemoteServerMenu({
             )}
           </Box>
 
-          {server.transport !== 'claudeai-proxy' && (
+          {server.transport !== 'claudeai-proxy' && !isKnownNoAuthBuiltin && (
             <Box>
               <Text bold>Auth: </Text>
               {isEffectivelyAuthenticated ? (
