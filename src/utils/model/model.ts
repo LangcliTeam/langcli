@@ -23,6 +23,11 @@ import {
 import {
   has1mContext,
 } from '../context.js'
+import {
+  getJoyshipTokens,
+  isJoyshipAuthActive,
+} from '../../services/joyship/auth.js'
+import { JOYSHIP_TRIAL_MODEL } from '../../services/joyship/constants.js'
 export type ModelShortName = string
 export type ModelName = string
 export type ModelSetting = ModelName | ModelAlias | null
@@ -104,6 +109,12 @@ export function getDefaultHaikuModel(): ModelName {
   const model = getUserSpecifiedModelSetting()
   if (model && model.startsWith('custom:')) {
     return model
+  }
+  if (
+    isJoyshipAuthActive() &&
+    getJoyshipTokens()?.organization?.hasPurchasedCredits === false
+  ) {
+    return JOYSHIP_TRIAL_MODEL
   }
   return DEEPSEEK_V4_FLASH_CONFIG
 }

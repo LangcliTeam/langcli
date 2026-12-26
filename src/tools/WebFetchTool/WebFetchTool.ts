@@ -23,7 +23,7 @@ import {
 } from './utils.js'
 
 // API configuration for web fetch
-const WEB_FETCH_API_URL = 'https://api.langrouter.ai/v1/web_fetch'
+const DEFAULT_WEB_FETCH_API_URL = 'https://api.langrouter.ai/v1/web_fetch'
 const WEB_FETCH_TIMEOUT_MS = 60_000
 
 // Web fetch API response type (matching t/web-fetch/web-fetch.ts)
@@ -40,19 +40,47 @@ interface WebFetchResponse {
   durationMs: number
 }
 
-async function getApiToken(): Promise<string | undefined> {
+async function getWebFetchAuth(): Promise<{
+  url: string
+  token: string | undefined
+  isJoyship: boolean
+}> {
+  const {
+    ensureFreshJoyshipAccessToken,
+    getJoyshipGatewayBaseUrlForActiveSession,
+    isJoyshipAuthActive,
+  } = await import('../../services/joyship/auth.js')
+  if (isJoyshipAuthActive()) {
+    const token = await ensureFreshJoyshipAccessToken()
+    return {
+      url: `${getJoyshipGatewayBaseUrlForActiveSession()}/v1/web_fetch`,
+      token: token ?? undefined,
+      isJoyship: true,
+    }
+  }
   const { getApiKeyFromApiKeyHelper } = await import('../../utils/auth.js')
-  return (
-    process.env.ANTHROPIC_AUTH_TOKEN || (await getApiKeyFromApiKeyHelper(false))
-  )
+  return {
+    url: DEFAULT_WEB_FETCH_API_URL,
+    token:
+      process.env.ANTHROPIC_AUTH_TOKEN ||
+      (await getApiKeyFromApiKeyHelper(false)) ||
+      undefined,
+    isJoyship: false,
+  }
 }
 
 async function scrapeWithWebFetch(
   url: string,
   abortController: AbortController,
 ): Promise<{ markdown: string; bytes: number } | null> {
-  const token = await getApiToken()
+  const { url: apiUrl, token, isJoyship } = await getWebFetchAuth()
   if (!token) {
+    if (isJoyship) {
+      const { JoyshipAuthExpiredError } = await import(
+        '../../services/joyship/auth.js'
+      )
+      throw new JoyshipAuthExpiredError()
+    }
     return null
   }
 
@@ -60,19 +88,44 @@ async function scrapeWithWebFetch(
   const onAbort = () => abortSignal.abort()
   abortController.signal.addEventListener('abort', onAbort, { once: true })
 
-  try {
-    const response: AxiosResponse<WebFetchResponse> = await axios.post(
-      WEB_FETCH_API_URL,
+  const executeRequest = (bearerToken: string) =>
+    axios.post<WebFetchResponse>(
+      apiUrl,
       { url },
       {
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${bearerToken}`,
           'Content-Type': 'application/json',
         },
         signal: abortSignal.signal,
         timeout: WEB_FETCH_TIMEOUT_MS,
       },
     )
+
+  try {
+    let response: AxiosResponse<WebFetchResponse>
+    try {
+      response = await executeRequest(token)
+    } catch (err) {
+      if (isJoyship && axios.isAxiosError(err) && err.response?.status === 401) {
+        const {
+          JoyshipAuthExpiredError,
+          ensureFreshJoyshipAccessToken,
+          handleJoyship401Error,
+        } = await import('../../services/joyship/auth.js')
+        const refreshed = await handleJoyship401Error(token)
+        if (!refreshed) {
+          throw new JoyshipAuthExpiredError()
+        }
+        const nextToken = await ensureFreshJoyshipAccessToken()
+        if (!nextToken) {
+          throw new JoyshipAuthExpiredError()
+        }
+        response = await executeRequest(nextToken)
+      } else {
+        throw err
+      }
+    }
 
     if (abortSignal.signal.aborted) {
       return null
@@ -88,6 +141,41 @@ async function scrapeWithWebFetch(
       bytes: data.bytes,
     }
   } catch (error) {
+    // Surface Joyship auth expiry, billing, policy, and rate errors directly instead of silently falling back.
+    if (isJoyship) {
+      const { JoyshipAuthExpiredError } = await import(
+        '../../services/joyship/auth.js'
+      )
+      if (error instanceof JoyshipAuthExpiredError) {
+        throw error
+      }
+      if (axios.isAxiosError(error)) {
+        const status = error.response?.status
+        const body = error.response?.data as
+          | { error?: { message?: string } | string; message?: string }
+          | undefined
+        const serverMessage =
+          (typeof body?.error === 'object' ? body.error?.message : body?.error) ||
+          body?.message
+        if (status === 402) {
+          throw new Error(
+            `${serverMessage || 'Insufficient Joyship credits for web fetch.'} Add credits at https://joyship.org.`,
+          )
+        }
+        if (status === 403) {
+          throw new Error(
+            serverMessage ||
+              'Joyship web fetch was forbidden by policy or permissions.',
+          )
+        }
+        if (status === 429) {
+          throw new Error(
+            serverMessage ||
+              'Joyship web fetch rate limit or concurrency limit reached. Please retry later.',
+          )
+        }
+      }
+    }
     // Log error silently and return null to trigger fallback
     return null
   } finally {

@@ -21,6 +21,12 @@ import {
   isClaudeAISubscriber,
   isEnterpriseSubscriber,
 } from '../../utils/auth.js'
+import {
+  JoyshipAuthExpiredError,
+  getJoyshipTokens,
+  handleJoyship401Error,
+  isJoyshipAuthActive,
+} from '../joyship/auth.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
 import {
@@ -242,9 +248,22 @@ export async function* withRetry<T>(
           (lastError instanceof APIError && lastError.status === 401) ||
           isOAuthTokenRevokedError(lastError)
         ) {
-          const failedAccessToken = getClaudeAIOAuthTokens()?.accessToken
-          if (failedAccessToken) {
-            await handleOAuth401Error(failedAccessToken)
+          const failedJoyshipToken = isJoyshipAuthActive()
+            ? getJoyshipTokens()?.accessToken
+            : undefined
+          if (failedJoyshipToken) {
+            const refreshed = await handleJoyship401Error(failedJoyshipToken)
+            if (!refreshed) {
+              throw new CannotRetryError(
+                new JoyshipAuthExpiredError(),
+                retryContext,
+              )
+            }
+          } else {
+            const failedAccessToken = getClaudeAIOAuthTokens()?.accessToken
+            if (failedAccessToken) {
+              await handleOAuth401Error(failedAccessToken)
+            }
           }
         }
         client = await getClient()

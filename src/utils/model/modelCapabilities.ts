@@ -13,6 +13,10 @@ import { jsonStringify } from '../slowOperations.js'
 import { CANONICAL_ID_TO_PROTOCOL } from './configs.js'
 import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from './providers.js'
 import { logError } from 'src/utils/log.js'
+import {
+  getJoyshipGatewayBaseUrlForActiveSession,
+  isJoyshipAuthActive,
+} from '../../services/joyship/auth.js'
 
 // .strip() — don't persist internal-only fields (mycro_deployments etc.) to disk
 const ModelCapabilitySchema = lazySchema(() =>
@@ -86,7 +90,10 @@ export async function refreshModelCapabilities(): Promise<void> {
   //if (isEssentialTrafficOnly()) return
 
   try {
-    const response = await fetch('https://api.langrouter.ai/v1/models')
+    const modelsUrl = isJoyshipAuthActive()
+      ? `${getJoyshipGatewayBaseUrlForActiveSession()}/v1/models`
+      : 'https://api.langrouter.ai/v1/models'
+    const response = await fetch(modelsUrl)
     const json = await response.json()
     const data: Array<{
       id: string

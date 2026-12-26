@@ -5,10 +5,24 @@
 import axios, { type AxiosResponse } from 'axios'
 import { AbortError } from '../../../utils/errors.js'
 import { getApiKeyFromApiKeyHelper } from '../../../utils/auth.js'
+import {
+  JoyshipAuthExpiredError,
+  ensureFreshJoyshipAccessToken,
+  getJoyshipGatewayBaseUrlForActiveSession,
+  handleJoyship401Error,
+  isJoyshipAuthActive,
+} from '../../../services/joyship/auth.js'
 import type { SearchResult, SearchOptions, WebSearchAdapter } from './types.js'
 
 const FETCH_TIMEOUT_MS = 60_000
-const API_BASE_URL = 'https://api.langrouter.ai/v1/web_search'
+const DEFAULT_SEARCH_API_URL = 'https://api.langrouter.ai/v1/web_search'
+
+function resolveSearchApiUrl(): string {
+  if (isJoyshipAuthActive()) {
+    return `${getJoyshipGatewayBaseUrlForActiveSession()}/v1/web_search`
+  }
+  return DEFAULT_SEARCH_API_URL
+}
 
 interface WebSearchHit {
   title: string
@@ -31,11 +45,21 @@ interface WebSearchResponse {
   durationSeconds: number
 }
 
-async function getApiToken(): Promise<string | undefined> {
-  return (
-    process.env.ANTHROPIC_AUTH_TOKEN ||
-    (await getApiKeyFromApiKeyHelper(false))
-  )
+async function getApiToken(): Promise<{
+  token: string | undefined
+  isJoyship: boolean
+}> {
+  if (isJoyshipAuthActive()) {
+    const token = await ensureFreshJoyshipAccessToken()
+    return { token: token ?? undefined, isJoyship: true }
+  }
+  return {
+    token:
+      process.env.ANTHROPIC_AUTH_TOKEN ||
+      (await getApiKeyFromApiKeyHelper(false)) ||
+      undefined,
+    isJoyship: false,
+  }
 }
 
 export class ApiSearchAdapter implements WebSearchAdapter {
@@ -51,20 +75,23 @@ export class ApiSearchAdapter implements WebSearchAdapter {
 
     onProgress?.({ type: 'query_update', query })
 
-    const token = await getApiToken()
+    const { token, isJoyship } = await getApiToken()
     if (!token) {
+      if (isJoyship) {
+        throw new JoyshipAuthExpiredError()
+      }
       throw new Error('No API token available for web search')
     }
 
     const abortController = new AbortController()
+    const onAbort = () => abortController.abort()
     if (signal) {
-      signal.addEventListener('abort', () => abortController.abort(), { once: true })
+      signal.addEventListener('abort', onAbort, { once: true })
     }
 
-    let response: AxiosResponse<WebSearchResponse>
-    try {
-      response = await axios.post<WebSearchResponse>(
-        API_BASE_URL,
+    const executeRequest = (bearerToken: string) =>
+      axios.post<WebSearchResponse>(
+        resolveSearchApiUrl(),
         {
           query,
           ...(allowedDomains?.length && { allowed_domains: allowedDomains }),
@@ -72,22 +99,67 @@ export class ApiSearchAdapter implements WebSearchAdapter {
         },
         {
           headers: {
-            'Authorization': `Bearer ${token}`,
+            Authorization: `Bearer ${bearerToken}`,
             'Content-Type': 'application/json',
           },
           signal: abortController.signal,
           timeout: FETCH_TIMEOUT_MS,
         },
       )
-    } catch (e) {
-      if (axios.isCancel(e) || abortController.signal.aborted) {
+
+    let response: AxiosResponse<WebSearchResponse>
+    try {
+      try {
+        response = await executeRequest(token)
+      } catch (e) {
+        if (axios.isCancel(e) || abortController.signal.aborted) {
+          throw new AbortError()
+        }
+        if (isJoyship && axios.isAxiosError(e) && e.response?.status === 401) {
+          const refreshed = await handleJoyship401Error(token)
+          if (!refreshed) {
+            throw new JoyshipAuthExpiredError()
+          }
+          const nextToken = await ensureFreshJoyshipAccessToken()
+          if (!nextToken) {
+            throw new JoyshipAuthExpiredError()
+          }
+          try {
+            response = await executeRequest(nextToken)
+          } catch (retryErr) {
+            if (axios.isCancel(retryErr) || abortController.signal.aborted) {
+              throw new AbortError()
+            }
+            if (
+              axios.isAxiosError(retryErr) &&
+              retryErr.response?.status === 402
+            ) {
+              throw new Error(
+                'Insufficient Joyship organization credits (402). Add credits at https://joyship.org.',
+              )
+            }
+            throw retryErr
+          }
+        } else if (
+          isJoyship &&
+          axios.isAxiosError(e) &&
+          e.response?.status === 402
+        ) {
+          throw new Error(
+            'Insufficient Joyship organization credits (402). Add credits at https://joyship.org.',
+          )
+        } else {
+          throw e
+        }
+      }
+
+      if (abortController.signal.aborted) {
         throw new AbortError()
       }
-      throw e
-    }
-
-    if (abortController.signal.aborted) {
-      throw new AbortError()
+    } finally {
+      if (signal) {
+        signal.removeEventListener('abort', onAbort)
+      }
     }
 
     const results = this.parseSearchResults(response.data)

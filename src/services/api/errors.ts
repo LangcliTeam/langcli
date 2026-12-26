@@ -49,6 +49,10 @@ import {
   type OverageDisabledReason,
 } from '../claudeAiLimits.js'
 import { shouldProcessRateLimits } from '../rateLimitMocking.js' // Used for /mock-limits command
+import {
+  JoyshipAuthExpiredError,
+  isJoyshipAuthActive,
+} from '../joyship/auth.js'
 import { extractConnectionErrorDetails, formatAPIError } from './errorUtils.js'
 
 export const API_ERROR_MESSAGE_PREFIX = 'API Error'
@@ -448,6 +452,23 @@ export function getAssistantMessageFromError(
   if (error instanceof ImageSizeError || error instanceof ImageResizeError) {
     return createAssistantAPIErrorMessage({
       content: getImageTooLargeErrorMessage(),
+    })
+  }
+
+  if (error instanceof JoyshipAuthExpiredError) {
+    return createAssistantAPIErrorMessage({
+      content: error.message,
+      error: 'authentication_failed',
+    })
+  }
+
+  if (error instanceof APIError && error.status === 402) {
+    const content = isJoyshipAuthActive()
+      ? `${API_ERROR_MESSAGE_PREFIX}: ${error.message} Add credits at https://joyship.org.`
+      : `${API_ERROR_MESSAGE_PREFIX}: ${error.message}`
+    return createAssistantAPIErrorMessage({
+      content,
+      error: 'billing_error',
     })
   }
 

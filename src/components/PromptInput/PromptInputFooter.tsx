@@ -33,6 +33,7 @@ import {
   type SuggestionItem,
 } from './PromptInputFooterSuggestions.js'
 import { PromptInputHelpMenu } from './PromptInputHelpMenu.js'
+import { ProviderIndicator } from './ProviderIndicator.js'
 
 type Props = {
   apiKeyStatus: VerificationStatus
@@ -202,6 +203,7 @@ function PromptInputFooter({
           />
         </Box>
         <Box flexShrink={1} gap={1}>
+          <ProviderIndicator />
           {isFullscreen ? null : (
             <Notifications
               apiKeyStatus={apiKeyStatus}

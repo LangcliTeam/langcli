@@ -22,6 +22,11 @@ import {
   getSessionId,
 } from '../../bootstrap/state.js'
 import { getOauthConfig } from '../../constants/oauth.js'
+import {
+  ensureFreshJoyshipAccessToken,
+  getJoyshipGatewayBaseUrlForActiveSession,
+  isJoyshipAuthActive,
+} from '../joyship/auth.js'
 import { isDebugToStdErr, logForDebugging } from '../../utils/debug.js'
 import {
   getAWSRegion,
@@ -140,9 +145,13 @@ export async function getAnthropicClient({
 
   logForDebugging('[API:auth] OAuth token check starting')
   await checkAndRefreshOAuthTokenIfNeeded()
+  const useJoyshipAuth = !customModelConfig?.baseUrl && isJoyshipAuthActive()
+  const joyshipAccessToken = useJoyshipAuth
+    ? await ensureFreshJoyshipAccessToken()
+    : null
   logForDebugging('[API:auth] OAuth token check complete')
 
-  if (!isClaudeAISubscriber()) {
+  if (!isClaudeAISubscriber() && !useJoyshipAuth) {
     await configureApiKeyHeaders(defaultHeaders, getIsNonInteractiveSession())
   }
 
@@ -311,16 +320,26 @@ export async function getAnthropicClient({
 
   // Determine authentication method based on available tokens
   const clientConfig: ConstructorParameters<typeof Anthropic>[0] = {
-    apiKey: isClaudeAISubscriber()
-      ? null
-      : customModelConfig?.envKey
-        ? process.env[customModelConfig.envKey] || apiKey || getAnthropicApiKey()
-        : apiKey || getAnthropicApiKey(),
-    authToken: isClaudeAISubscriber()
-      ? getClaudeAIOAuthTokens()?.accessToken
-      : undefined,
+    apiKey:
+      useJoyshipAuth || isClaudeAISubscriber()
+        ? null
+        : customModelConfig?.envKey
+          ? process.env[customModelConfig.envKey] ||
+            apiKey ||
+            getAnthropicApiKey()
+          : apiKey || getAnthropicApiKey(),
+    authToken: useJoyshipAuth
+      ? joyshipAccessToken ?? undefined
+      : isClaudeAISubscriber()
+        ? getClaudeAIOAuthTokens()?.accessToken
+        : undefined,
+    // Route Joyship OAuth sessions to the Joyship LLM gateway.
+    ...(useJoyshipAuth
+      ? { baseURL: getJoyshipGatewayBaseUrlForActiveSession() }
+      : {}),
     // Set baseURL from OAuth config when using staging OAuth
-    ...(process.env.USER_TYPE === 'ant' &&
+    ...(!useJoyshipAuth &&
+    process.env.USER_TYPE === 'ant' &&
     isEnvTruthy(process.env.USE_STAGING_OAUTH)
       ? { baseURL: getOauthConfig().BASE_API_URL }
       : {}),

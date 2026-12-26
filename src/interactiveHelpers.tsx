@@ -29,6 +29,7 @@ import {
   resetGrowthBook,
 } from './services/analytics/growthbook.js'
 import { isQualifiedForGrove } from './services/api/grove.js'
+import { isJoyshipAuthActive } from './services/joyship/auth.js'
 import { handleMcpjsonServerApprovals } from './services/mcpServerApproval.js'
 import { AppStateProvider } from './state/AppState.js'
 import { onChangeAppState } from './state/onChangeAppState.js'
@@ -184,7 +185,7 @@ export async function showSetupScreens(
   if (
     !config.theme ||
     !config.hasCompletedOnboarding || // always show onboarding at least once
-    !isHavingSettingsFile()
+    (!isHavingSettingsFile() && !isJoyshipAuthActive())
   ) {
     onboardingShown = true
     const { Onboarding } = await import('./components/Onboarding.js')

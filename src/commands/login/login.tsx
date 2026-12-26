@@ -12,6 +12,11 @@ import { Dialog } from '../../components/design-system/Dialog.js'
 import { useMainLoopModel } from '../../hooks/useMainLoopModel.js'
 import { Text } from '../../ink.js'
 import { refreshGrowthBookAfterAuthChange } from '../../services/analytics/growthbook.js'
+import {
+  getJoyshipDefaultModelForTokens,
+  getJoyshipTokens,
+  isJoyshipAuthActive,
+} from '../../services/joyship/auth.js'
 import { refreshPolicyLimits } from '../../services/policyLimits/index.js'
 import { refreshRemoteManagedSettings } from '../../services/remoteManagedSettings/index.js'
 import type { LocalJSXCommandOnDone } from '../../types/command.js'
@@ -23,6 +28,7 @@ import {
   resetBypassPermissionsCheck,
 } from '../../utils/permissions/bypassPermissionsKillswitch.js'
 import { resetUserCache } from '../../utils/user.js'
+import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 
 export async function call(
   onDone: LocalJSXCommandOnDone,
@@ -69,8 +75,16 @@ export async function call(
             )
           }
           // Increment authVersion to trigger re-fetching of auth-dependent data in hooks (e.g., MCP servers)
+          const persistedModel = getSettings_DEPRECATED()?.model
           context.setAppState(prev => ({
             ...prev,
+            ...(isJoyshipAuthActive()
+              ? {
+                  mainLoopModel:
+                    persistedModel ||
+                    getJoyshipDefaultModelForTokens(getJoyshipTokens()),
+                }
+              : {}),
             authVersion: prev.authVersion + 1,
           }))
         }
@@ -85,11 +99,13 @@ export function Login(props: {
   startingMessage?: string
 }): React.ReactNode {
   const mainLoopModel = useMainLoopModel()
+  const [inSubStep, setInSubStep] = React.useState(false)
 
   return (
     <Dialog
       title="Login"
       onCancel={() => props.onDone(false, mainLoopModel)}
+      isCancelActive={!inSubStep}
       color="permission"
       inputGuide={exitState =>
         exitState.pending ? (
@@ -107,6 +123,7 @@ export function Login(props: {
       <ConsoleOAuthFlow
         onDone={() => props.onDone(true, mainLoopModel)}
         startingMessage={props.startingMessage}
+        onSubStepChange={setInSubStep}
       />
     </Dialog>
   )

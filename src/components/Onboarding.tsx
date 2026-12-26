@@ -165,16 +165,14 @@ export function Onboarding({ onDone }: Props): React.ReactNode {
     })
   }
 
-  if (oauthEnabled) {
-    steps.push({
-      id: 'oauth',
-      component: (
-        <SkippableStep skip={skipOAuth} onSkip={goToNextStep}>
-          <ConsoleOAuthFlow onDone={goToNextStep} />
-        </SkippableStep>
-      ),
-    })
-  }
+  steps.push({
+    id: 'oauth',
+    component: (
+      <SkippableStep skip={skipOAuth} onSkip={goToNextStep}>
+        <ConsoleOAuthFlow onDone={goToNextStep} />
+      </SkippableStep>
+    ),
+  })
 
   steps.push({ id: 'security', component: securityStep })
 

@@ -10,10 +10,19 @@ import { clearPolicyLimitsCache } from '../../services/policyLimits/index.js'
 // flushTelemetry is loaded lazily to avoid pulling in ~1.1MB of OpenTelemetry at startup
 import { clearRemoteManagedSettingsCache } from '../../services/remoteManagedSettings/index.js'
 import { getClaudeAIOAuthTokens, removeApiKey } from '../../utils/auth.js'
+import { clearOpenAIClientCache } from '../../services/api/openai/client.js'
+import {
+  clearJoyshipTokenCache,
+  logoutJoyship,
+} from '../../services/joyship/auth.js'
 import { clearBetasCaches } from '../../utils/betas.js'
 import { saveGlobalConfig } from '../../utils/config.js'
 import { gracefulShutdownSync } from '../../utils/gracefulShutdown.js'
 import { getSecureStorage } from '../../utils/secureStorage/index.js'
+import {
+  getSettingsForSource,
+  updateSettingsForSource,
+} from '../../utils/settings/settings.js'
 import { clearToolSchemaCache } from '../../utils/toolSchemaCache.js'
 import { resetUserCache } from '../../utils/user.js'
 
@@ -28,9 +37,19 @@ export async function performLogout({
 
   await removeApiKey()
 
+  // Revoke Joyship OAuth session remotely if active (best-effort)
+  await logoutJoyship()
+  if (getSettingsForSource('userSettings')?.authProvider === 'joyship') {
+    updateSettingsForSource('userSettings', {
+      authProvider: undefined as unknown as 'joyship',
+    })
+  }
+
   // Wipe all secure storage data on logout
   const secureStorage = getSecureStorage()
   secureStorage.delete()
+
+  clearOpenAIClientCache()
 
   await clearAuthRelatedCaches()
   saveGlobalConfig(current => {
@@ -55,6 +74,7 @@ export async function performLogout({
 export async function clearAuthRelatedCaches(): Promise<void> {
   // Clear the OAuth token cache
   getClaudeAIOAuthTokens.cache?.clear?.()
+  clearJoyshipTokenCache()
   clearTrustedDeviceTokenCache()
   clearBetasCaches()
   clearToolSchemaCache()
@@ -78,7 +98,7 @@ export async function call(): Promise<React.ReactNode> {
   await performLogout({ clearOnboarding: true })
 
   const message = (
-    <Text>Successfully logged out from your Anthropic account.</Text>
+    <Text>Successfully logged out from your account.</Text>
   )
 
   setTimeout(() => {

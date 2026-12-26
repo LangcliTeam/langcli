@@ -7,7 +7,7 @@ import { installOAuthTokens } from '../cli/handlers/auth.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { setClipboard } from '../ink/termio/osc.js';
 import { useTerminalNotification } from '../ink/useTerminalNotification.js';
-import { Box, Link, Text } from '../ink.js';
+import { Box, Link, Text, useInput } from '../ink.js';
 import { useKeybinding } from '../keybindings/useKeybinding.js';
 import { getSSLErrorHint } from '../services/api/errorUtils.js';
 import { sendNotification } from '../services/notifier.js';
@@ -15,8 +15,13 @@ import { OAuthService } from '../services/oauth/index.js';
 import { getOauthAccountInfo, validateForceLoginOrg } from '../utils/auth.js';
 import { logError } from '../utils/log.js';
 import { applyConfigEnvironmentVariables } from '../utils/managedEnv.js';
-import { getSettings_DEPRECATED, updateSettingsForSource } from '../utils/settings/settings.js';
+import { getSettings_DEPRECATED, getSettingsForSource, updateSettingsForSource } from '../utils/settings/settings.js';
+import { isCustomModel } from '../utils/model/model.js';
+import { clearOpenAIClientCache } from '../services/api/openai/client.js';
+import { clearAuthRelatedCaches } from '../commands/logout/logout.js';
 import { KeyboardShortcutHint } from './design-system/KeyboardShortcutHint.js';
+import { Select } from './CustomSelect/select.js';
+import { JoyshipOAuthFlow } from './JoyshipOAuthFlow.js';
 import { Spinner } from './Spinner.js';
 import TextInput from './TextInput.js';
 type Props = {
@@ -24,6 +29,7 @@ type Props = {
   startingMessage?: string;
   mode?: 'login' | 'setup-token';
   forceLoginMethod?: 'claudeai' | 'console';
+  onSubStepChange?: (inSubStep: boolean) => void;
 };
 type OAuthStatus =
   | {
@@ -61,6 +67,7 @@ export function ConsoleOAuthFlow({
   startingMessage,
   mode = 'login',
   forceLoginMethod: forceLoginMethodProp,
+  onSubStepChange,
 }: Props): React.ReactNode {
   const settings = getSettings_DEPRECATED() || {};
   const forceLoginMethod = forceLoginMethodProp ?? settings.forceLoginMethod;
@@ -382,6 +389,8 @@ export function ConsoleOAuthFlow({
           setCursorOffset={setCursorOffset}
           textInputColumns={textInputColumns}
           handleSubmitCode={handleSubmitCode}
+          onJoyshipDone={onDone}
+          onSubStepChange={onSubStepChange}
           setOAuthStatus={setOAuthStatus}
           setLoginWithClaudeAi={setLoginWithClaudeAi}
         />
@@ -401,6 +410,8 @@ type OAuthStatusMessageProps = {
   setCursorOffset: (offset: number) => void;
   textInputColumns: number;
   handleSubmitCode: (value: string, url: string) => void;
+  onJoyshipDone: () => void;
+  onSubStepChange?: (inSubStep: boolean) => void;
   setOAuthStatus: (status: OAuthStatus) => void;
   setLoginWithClaudeAi: (value: boolean) => void;
 };
@@ -416,12 +427,70 @@ function OAuthStatusMessage({
   setCursorOffset,
   textInputColumns,
   handleSubmitCode,
+  onJoyshipDone,
+  onSubStepChange,
   setOAuthStatus,
   setLoginWithClaudeAi,
 }: OAuthStatusMessageProps): React.ReactNode {
+  const [selectedMethod, setSelectedMethod] = useState<
+    'select' | 'joyship-oauth' | 'langrouter-api-key'
+  >('select');
+  const [langRouterMode, setLangRouterMode] = useState<'choice' | 'input'>('choice');
   const [apiKey, setApiKey] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  const userSettings = getSettingsForSource('userSettings') || {};
+  const existingBaseUrl = userSettings.env?.ANTHROPIC_BASE_URL;
+  const existingAuthToken = userSettings.env?.ANTHROPIC_AUTH_TOKEN;
+  const hasExistingLangRouter = Boolean(existingBaseUrl && existingAuthToken);
+
+  useEffect(() => {
+    onSubStepChange?.(oauthStatus.state !== 'idle' || selectedMethod !== 'select');
+  }, [oauthStatus.state, selectedMethod, onSubStepChange]);
+
+  useInput(
+    (_input, key) => {
+      if (key.escape) {
+        if (langRouterMode === 'input' && hasExistingLangRouter) {
+          setLangRouterMode('choice');
+        } else {
+          setSelectedMethod('select');
+          setLangRouterMode('choice');
+        }
+        setSaveError(null);
+      }
+    },
+    {
+      isActive: oauthStatus.state === 'idle' && selectedMethod === 'langrouter-api-key',
+    },
+  );
+
+  const handleReuseLangRouter = useCallback(async () => {
+    setIsSaving(true);
+    setSaveError(null);
+    try {
+      const currentModel = getSettingsForSource('userSettings')?.model;
+      const result = updateSettingsForSource('userSettings', {
+        authProvider: 'langrouter',
+        ...(currentModel && isCustomModel(currentModel)
+          ? { model: 'langrouter/auto' }
+          : {}),
+      });
+      if (result.error) {
+        setSaveError(result.error.message);
+        return;
+      }
+      applyConfigEnvironmentVariables();
+      clearOpenAIClientCache();
+      await clearAuthRelatedCaches();
+      setOAuthStatus({ state: 'success' });
+    } catch (err) {
+      setSaveError((err as Error).message);
+    } finally {
+      setIsSaving(false);
+    }
+  }, [setOAuthStatus]);
 
   const handleApiKeySubmit = useCallback(
     async (value: string) => {
@@ -434,7 +503,10 @@ function OAuthStatusMessage({
       setSaveError(null);
 
       try {
+        // Keep any existing Joyship OAuth session in secure storage so users
+        // can switch back without re-running browser authorization.
         const result = updateSettingsForSource('userSettings', {
+          authProvider: 'langrouter',
           env: {
             ANTHROPIC_BASE_URL: 'https://api.langrouter.ai',
             ANTHROPIC_AUTH_TOKEN: value.trim(),
@@ -448,6 +520,8 @@ function OAuthStatusMessage({
         }
 
         applyConfigEnvironmentVariables();
+        clearOpenAIClientCache();
+        await clearAuthRelatedCaches();
 
         setOAuthStatus({
           state: 'success',
@@ -463,37 +537,131 @@ function OAuthStatusMessage({
 
   switch (oauthStatus.state) {
     case 'idle': {
+      if (selectedMethod === 'joyship-oauth') {
+        return (
+          <Box marginTop={1}>
+            <JoyshipOAuthFlow
+              startingMessage={startingMessage || 'Sign in with Joyship OAuth'}
+              onDone={() => {
+                onJoyshipDone();
+              }}
+              onCancel={() => setSelectedMethod('select')}
+            />
+          </Box>
+        );
+      }
+      if (selectedMethod === 'langrouter-api-key') {
+        if (hasExistingLangRouter && langRouterMode === 'choice') {
+          return (
+            <Box flexDirection="column" gap={1} marginTop={1}>
+              <Text bold={true}>{startingMessage || 'Welcome to Langcli'}</Text>
+              <Text>Found an existing LangRouter configuration ({existingBaseUrl}).</Text>
+              <Select<'reuse' | 'replace'>
+                hideIndexes
+                options={[
+                  {
+                    label: 'Use existing LangRouter config',
+                    value: 'reuse',
+                    description: `${existingBaseUrl} · no re-entry needed`,
+                    dimDescription: false,
+                  },
+                  {
+                    label: 'Enter a new LangRouter API key',
+                    value: 'replace',
+                    description: 'Replace ANTHROPIC_AUTH_TOKEN with a new key',
+                    dimDescription: false,
+                  },
+                ]}
+                onChange={choice => {
+                  if (choice === 'reuse') {
+                    void handleReuseLangRouter();
+                  } else {
+                    setLangRouterMode('input');
+                  }
+                }}
+                onCancel={() => {
+                  setSelectedMethod('select');
+                  setSaveError(null);
+                }}
+                layout="expanded"
+              />
+              {saveError && <Text color="error">{saveError}</Text>}
+              {isSaving && (
+                <Box>
+                  <Spinner />
+                  <Text>Saving...</Text>
+                </Box>
+              )}
+              <Text dimColor italic>
+                Enter to confirm · Esc to go back
+              </Text>
+            </Box>
+          );
+        }
+        return (
+          <Box flexDirection="column" gap={1} marginTop={1}>
+            <Text bold={true}>{startingMessage || 'Welcome to Langcli'}</Text>
+            <Text>Please input langrouter.ai api-key and press enter to continue:</Text>
+            <Box borderStyle="round" borderColor="cyan" flexDirection="column" paddingX={1}>
+              <TextInput
+                value={apiKey}
+                onChange={setApiKey}
+                onSubmit={handleApiKeySubmit}
+                cursorOffset={cursorOffset}
+                onChangeCursorOffset={setCursorOffset}
+                columns={textInputColumns}
+                placeholder="Enter your api-key here..."
+                focus={true}
+                showCursor={true}
+              />
+            </Box>
+            {saveError && <Text color="error">{saveError}</Text>}
+            {isSaving && (
+              <Box>
+                <Spinner />
+                <Text>Saving...</Text>
+              </Box>
+            )}
+            <Text dimColor italic>
+              Enter to save · Esc to go back
+            </Text>
+          </Box>
+        );
+      }
       return (
         <Box flexDirection="column" gap={1} marginTop={1}>
           <Text bold={true}>{startingMessage || 'Welcome to Langcli'}</Text>
-          <Text>Please input langrouter.ai api-key and press enter to continue:</Text>
-          <Box borderStyle="round" borderColor="cyan" flexDirection="column" paddingX={1}>
-            <TextInput
-              value={apiKey}
-              onChange={setApiKey}
-              onSubmit={handleApiKeySubmit}
-              cursorOffset={cursorOffset}
-              onChangeCursorOffset={setCursorOffset}
-              columns={textInputColumns}
-              placeholder="Enter your api-key here..."
-              focus={true}
-              showCursor={true}
-            />
-          </Box>
-          {saveError && <Text color="error">{saveError}</Text>}
-          {isSaving && (
-            <Box>
-              <Spinner />
-              <Text>Saving...</Text>
-            </Box>
-          )}
+          <Text>Select how you would like to sign in:</Text>
+          <Select<'joyship-oauth' | 'langrouter-api-key'>
+            hideIndexes
+            options={[
+              {
+                label: 'LangRouter.ai API Key',
+                value: 'langrouter-api-key',
+                description: 'Paste your LangRouter.ai API key manually',
+                dimDescription: false,
+              },
+              {
+                label: 'Joyship OAuth',
+                value: 'joyship-oauth',
+                description:
+                  'Sign in via browser and use Joyship org credits (LLM, Web Search & Web Fetch)',
+                dimDescription: false,
+              },
+            ]}
+            onChange={value => setSelectedMethod(value)}
+            layout="expanded"
+          />
+          <Text dimColor italic>
+            Use arrow keys to select · Enter to confirm
+          </Text>
         </Box>
       );
     }
     case 'success': {
       return (
         <Box flexDirection="column" gap={1}>
-          <Text color="success">✓ API key saved successfully!</Text>
+          <Text color="success">✓ Authentication saved successfully!</Text>
           <Text dimColor={true}>
             Press <Text bold={true}>Enter</Text> to continue…
           </Text>

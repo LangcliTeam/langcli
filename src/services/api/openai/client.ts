@@ -7,6 +7,11 @@ import { getProxyFetchOptions } from 'src/utils/proxy.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { isBuiltInOpenAIModel } from 'src/utils/model/configs.js'
 import { getSessionId } from '../../../bootstrap/state.js'
+import {
+  getJoyshipGatewayBaseUrlForActiveSession,
+  getJoyshipTokens,
+  isJoyshipAuthActive,
+} from '../../joyship/auth.js'
 
 /**
  * langrouter models that require an `x-opencode-session` header carrying the
@@ -75,6 +80,15 @@ function resolveOpenAIBaseURL(model?: string): string | undefined {
     return customConfig.baseURL
   }
 
+  // Built-in OpenAI-protocol models route to Joyship gateway when Joyship OAuth is active
+  if (model && isBuiltInOpenAIModel(model) && isJoyshipAuthActive()) {
+    let url = getJoyshipGatewayBaseUrlForActiveSession().replace(/\/$/, '')
+    if (!url.endsWith('/v1')) {
+      url += '/v1'
+    }
+    return url
+  }
+
   // Built-in OpenAI-protocol models fall back to ANTHROPIC_BASE_URL
   if (model && isBuiltInOpenAIModel(model) && process.env.ANTHROPIC_BASE_URL) {
     let url = process.env.ANTHROPIC_BASE_URL
@@ -102,10 +116,18 @@ function resolveOpenAIBaseURL(model?: string): string | undefined {
  * 2. OPENAI_API_KEY environment variable
  * 3. For built-in OpenAI-protocol models: ANTHROPIC_AUTH_TOKEN
  */
-function resolveOpenAIApiKey(model?: string): string {
+function resolveOpenAIApiKey(
+  model?: string,
+  joyshipAccessToken?: string,
+): string {
   const customConfig = model ? getCustomProviderConfig(model) : null
   if (customConfig?.apiKey) {
     return customConfig.apiKey
+  }
+
+  // Built-in OpenAI-protocol models use Joyship OAuth token when active
+  if (model && isBuiltInOpenAIModel(model) && isJoyshipAuthActive()) {
+    return joyshipAccessToken || getJoyshipTokens()?.accessToken || ''
   }
 
   // Built-in OpenAI-protocol models fall back to ANTHROPIC_AUTH_TOKEN
@@ -120,29 +142,115 @@ function resolveOpenAIApiKey(model?: string): string {
   return ''
 }
 
+/**
+ * Joyship gateway's global Hono error handler emits
+ * `{ error: true, status, message, code? }` instead of OpenAI's
+ * `{ error: { message, type, code? } }`. Without normalizing this before
+ * the OpenAI SDK parses the response, `APIError.makeMessage` stringifies the
+ * boolean `true` and discards `message`/`code` (producing e.g. `"403 true"`).
+ */
+export async function normalizeJoyshipErrorResponse(
+  response: Response,
+): Promise<Response> {
+  if (response.ok) {
+    return response
+  }
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+  if (!contentType.includes('application/json')) {
+    return response
+  }
+  let body: unknown
+  try {
+    body = await response.clone().json()
+  } catch {
+    return response
+  }
+  if (
+    !body ||
+    typeof body !== 'object' ||
+    (body as { error?: unknown }).error !== true ||
+    typeof (body as { message?: unknown }).message !== 'string'
+  ) {
+    return response
+  }
+  const payload = body as {
+    error: true
+    message: string
+    code?: unknown
+    type?: unknown
+  }
+  const errorType =
+    typeof payload.type === 'string'
+      ? payload.type
+      : response.status === 401
+        ? 'authentication_error'
+        : response.status === 403
+          ? 'permission_error'
+          : response.status === 429
+            ? 'rate_limit_error'
+            : response.status >= 500
+              ? 'server_error'
+              : 'invalid_request_error'
+  const headers = new Headers(response.headers)
+  headers.delete('content-length')
+  headers.delete('content-encoding')
+  headers.set('content-type', 'application/json')
+  return new Response(
+    JSON.stringify({
+      error: {
+        message: payload.message,
+        type: errorType,
+        ...(typeof payload.code === 'string' ? { code: payload.code } : {}),
+      },
+      status: response.status,
+    }),
+    {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    },
+  )
+}
+
 export function getOpenAIClient(options?: {
   maxRetries?: number
   fetchOverride?: typeof fetch
   source?: string
   model?: string
+  joyshipAccessToken?: string
 }): OpenAI {
   const customConfig = options?.model ? getCustomProviderConfig(options.model) : null
 
-  const apiKey = resolveOpenAIApiKey(options?.model)
+  const apiKey = resolveOpenAIApiKey(options?.model, options?.joyshipAccessToken)
   const baseURL = resolveOpenAIBaseURL(options?.model)
 
-  // For langrouter special models, carry the langcli session id so the upstream
-  // provider can correlate the request. Match case-insensitively and strip the
-  // `custom:` prefix so both built-in (minimax-m3) and custom model ids match.
-  // Custom models (with the `custom:` prefix) always carry the session header.
+  // For langrouter/joyship models, carry the langcli session id so the gateway
+  // and upstream provider can correlate the request. Joyship gateway requires
+  // `x-opencode-session` for User-Agent matching `langcli/*`.
   const opencodeSessionHeader: Record<string, string> = {}
   const isCustomModelRequest = (options?.model ?? '').startsWith('custom:')
   const normalizedModel = (options?.model ?? '')
     .replace(/^custom:/, '')
     .toLowerCase()
-  if (isCustomModelRequest || OPENCODE_SESSION_MODELS.has(normalizedModel)) {
+  const useJoyshipForModel =
+    !isCustomModelRequest &&
+    Boolean(options?.model && isBuiltInOpenAIModel(options.model)) &&
+    isJoyshipAuthActive()
+  if (
+    isCustomModelRequest ||
+    useJoyshipForModel ||
+    OPENCODE_SESSION_MODELS.has(normalizedModel)
+  ) {
     opencodeSessionHeader['x-opencode-session'] = getSessionId()
   }
+
+  const baseFetch = options?.fetchOverride ?? globalThis.fetch
+  const resolvedFetch = useJoyshipForModel
+    ? (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await baseFetch(input, init)
+        return normalizeJoyshipErrorResponse(response)
+      }) as typeof fetch
+    : options?.fetchOverride
 
   const client = new OpenAI({
     apiKey,
@@ -158,7 +266,7 @@ export function getOpenAIClient(options?: {
       ...opencodeSessionHeader,
     },
     fetchOptions: getProxyFetchOptions({ forAnthropicAPI: false }),
-    ...(options?.fetchOverride && { fetch: options.fetchOverride }),
+    ...(resolvedFetch && { fetch: resolvedFetch }),
   })
 
   if (!options?.fetchOverride && !customConfig) {

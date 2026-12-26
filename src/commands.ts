@@ -27,6 +27,7 @@ import initVerifiers from './commands/init-verifiers.js'
 import keybindings from './commands/keybindings/index.js'
 import login from './commands/login/index.js'
 import connect from './commands/connect/index.js'
+import provider from './commands/provider/index.js'
 //import logout from './commands/logout/index.js'
 import installGitHubApp from './commands/install-github-app/index.js'
 import installSlackApp from './commands/install-slack-app/index.js'
@@ -290,6 +291,7 @@ const COMMANDS = memoize((): Command[] => [
   init,
   keybindings,
   connect,
+  provider,
   installGitHubApp,
   installSlackApp,
   mcp,

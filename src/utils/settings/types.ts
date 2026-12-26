@@ -379,6 +379,12 @@ export const SettingsSchema = lazySchema(() =>
           'API provider type. "anthropic" uses the Anthropic API (default), "openai" uses the OpenAI Chat Completions API (/v1/chat/completions). ' +
             'When set to "openai", configure OPENAI_API_KEY, OPENAI_BASE_URL, and OPENAI_MODEL in env.',
         ),
+      authProvider: z
+        .enum(['joyship', 'langrouter', 'custom'])
+        .optional()
+        .describe(
+          'Active authentication provider managed by /login or /connect.',
+        ),
       model: z
         .string()
         .optional()

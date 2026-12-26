@@ -3,6 +3,10 @@ import figures from 'figures'
 import * as React from 'react'
 import { color, Text } from '../ink.js'
 import type { MCPServerConnection } from '../services/mcp/types.js'
+import {
+  getJoyshipGatewayBaseUrlForActiveSession,
+  isJoyshipAuthActive,
+} from '../services/joyship/auth.js'
 import { getAccountInformation, isClaudeAISubscriber } from './auth.js'
 import {
   getLargeMemoryFiles,
@@ -348,12 +352,19 @@ export function buildAPIProviderProperties(): Property[] {
   }
 
   if (apiProvider === 'firstParty') {
-    const anthropicBaseUrl = process.env.ANTHROPIC_BASE_URL
-    if (anthropicBaseUrl) {
+    if (isJoyshipAuthActive()) {
       properties.push({
-        label: 'Anthropic base URL',
-        value: anthropicBaseUrl,
+        label: 'Joyship gateway URL',
+        value: getJoyshipGatewayBaseUrlForActiveSession(),
       })
+    } else {
+      const anthropicBaseUrl = process.env.ANTHROPIC_BASE_URL
+      if (anthropicBaseUrl) {
+        properties.push({
+          label: 'Anthropic base URL',
+          value: anthropicBaseUrl,
+        })
+      }
     }
   } else if (apiProvider === 'bedrock') {
     const bedrockBaseUrl = process.env.BEDROCK_BASE_URL

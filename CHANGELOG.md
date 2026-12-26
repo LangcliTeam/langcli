@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.70
+
+- Integrated with joyship.org
+
 ## 0.1.61
 
 - Restore effort level for custom models when langcli restarted

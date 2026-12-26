@@ -1,10 +1,22 @@
 import * as React from 'react'
+import { resetCostState } from '../../bootstrap/state.js'
 import { Pane } from '../../components/design-system/Pane.js'
 import { Select } from '../../components/CustomSelect/select.js'
+import { JoyshipOAuthFlow } from '../../components/JoyshipOAuthFlow.js'
+import {
+  getJoyshipDefaultModelForTokens,
+  getJoyshipTokens,
+} from '../../services/joyship/auth.js'
+import { clearOpenAIClientCache } from '../../services/api/openai/client.js'
 import { Box, Text } from '../../ink.js'
 import { useKeybinding } from '../../keybindings/useKeybinding.js'
-import type { CommandResultDisplay } from '../../commands.js'
+import type {
+  CommandResultDisplay,
+  LocalJSXCommandContext,
+} from '../../commands.js'
 import type { LocalJSXCommandCall } from '../../types/command.js'
+import { stripSignatureBlocks } from '../../utils/messages.js'
+import { resetUserCache } from '../../utils/user.js'
 import {
   getSettings_DEPRECATED,
   getSettingsFilePathForSource,
@@ -18,7 +30,13 @@ import { useTerminalSize } from '../../hooks/useTerminalSize.js'
 // Types
 // ---------------------------------------------------------------------------
 
-type ConnectOption = 'langrouter' | 'deepseek' | 'mimo-go' | 'mimo-plan' | 'custom'
+type ConnectOption =
+  | 'joyship-oauth'
+  | 'langrouter'
+  | 'deepseek'
+  | 'mimo-go'
+  | 'mimo-plan'
+  | 'custom'
 
 type Props = {
   onDone: (
@@ -29,6 +47,7 @@ type Props = {
       submitNextInput?: boolean
     },
   ) => void
+  onJoyshipSuccess: () => Promise<void>
 }
 
 /** Describes a model entry to write into settings.modelProviders.openai */
@@ -260,6 +279,7 @@ function ProviderConnect({ config, onDone, onBack }: { config: ProviderConfig; o
       )
 
       const result = updateSettingsForSource('userSettings', {
+        authProvider: 'custom',
         env: {
           [config.envKeyName]: value.trim(),
         },
@@ -276,6 +296,7 @@ function ProviderConnect({ config, onDone, onBack }: { config: ProviderConfig; o
       }
 
       applyConfigEnvironmentVariables()
+      clearOpenAIClientCache()
       onDone(`${config.label} API key saved successfully`, { display: 'system' })
     } catch (err) {
       setSaveError((err as Error).message)
@@ -318,7 +339,7 @@ function ProviderConnect({ config, onDone, onBack }: { config: ProviderConfig; o
 // Select screen
 // ---------------------------------------------------------------------------
 
-function ConnectScreen({ onDone }: Props): React.ReactNode {
+function ConnectScreen({ onDone, onJoyshipSuccess }: Props): React.ReactNode {
   const [selectedOption, setSelectedOption] = React.useState<ConnectOption | null>(null)
 
   const handleCancel = React.useCallback(() => {
@@ -329,7 +350,23 @@ function ConnectScreen({ onDone }: Props): React.ReactNode {
     }
   }, [selectedOption, onDone])
 
-  useKeybinding('confirm:no', handleCancel, { context: 'Confirmation' })
+  useKeybinding('confirm:no', handleCancel, {
+    context: 'Confirmation',
+    isActive: selectedOption === null || selectedOption === 'custom',
+  })
+
+  if (selectedOption === 'joyship-oauth') {
+    return (
+      <Pane color="permission">
+        <JoyshipOAuthFlow
+          onDone={() => {
+            void onJoyshipSuccess()
+          }}
+          onCancel={() => setSelectedOption(null)}
+        />
+      </Pane>
+    )
+  }
 
   // Provider connect sub-screens
   if (selectedOption === 'deepseek' || selectedOption === 'mimo-go' || selectedOption === 'mimo-plan') {
@@ -373,6 +410,13 @@ function ConnectScreen({ onDone }: Props): React.ReactNode {
               label: 'LangRouter.ai API Key',
               value: 'langrouter',
               description: 'The convenient way to use mainstream LLM models.',
+              dimDescription: false,
+            },
+            {
+              label: 'Joyship OAuth',
+              value: 'joyship-oauth',
+              description:
+                'Sign in via browser and use Joyship org credits (LLM, Web Search & Web Fetch)',
               dimDescription: false,
             },
             {
@@ -422,6 +466,23 @@ function ConnectScreen({ onDone }: Props): React.ReactNode {
 // Command entrypoint
 // ---------------------------------------------------------------------------
 
-export const call: LocalJSXCommandCall = async (onDone, _context) => {
-  return <ConnectScreen onDone={onDone} />
+export const call: LocalJSXCommandCall = async (
+  onDone,
+  context: LocalJSXCommandContext,
+) => {
+  const handleJoyshipSuccess = async () => {
+    await context.onChangeAPIKey()
+    context.setMessages(stripSignatureBlocks)
+    resetCostState()
+    resetUserCache()
+    const tokens = getJoyshipTokens()
+    const persistedModel = getSettings_DEPRECATED()?.model
+    context.setAppState(prev => ({
+      ...prev,
+      mainLoopModel: persistedModel || getJoyshipDefaultModelForTokens(tokens),
+      authVersion: prev.authVersion + 1,
+    }))
+    onDone('Signed in with Joyship OAuth', { display: 'system' })
+  }
+  return <ConnectScreen onDone={onDone} onJoyshipSuccess={handleJoyshipSuccess} />
 }

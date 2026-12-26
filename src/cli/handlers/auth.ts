@@ -17,6 +17,11 @@ import {
   shouldUseClaudeAIAuth,
   storeOAuthAccountInfo,
 } from '../../services/oauth/client.js'
+import {
+  getJoyshipAccountInfo,
+  getJoyshipGatewayBaseUrlForActiveSession,
+  isJoyshipAuthActive,
+} from '../../services/joyship/auth.js'
 import { getOauthProfileFromOauthToken } from '../../services/oauth/getOauthProfile.js'
 import { OAuthService } from '../../services/oauth/index.js'
 import type { OAuthTokens } from '../../services/oauth/types.js'
@@ -240,12 +245,20 @@ export async function authStatus(opts: {
   const oauthAccount = getOauthAccountInfo()
   const subscriptionType = getSubscriptionType()
   const using3P = isUsing3PServices()
+  const joyshipActive = isJoyshipAuthActive()
+  const joyshipInfo = joyshipActive ? getJoyshipAccountInfo() : null
   const loggedIn =
-    hasToken || apiKeySource !== 'none' || hasApiKeyEnvVar || using3P
+    joyshipActive ||
+    hasToken ||
+    apiKeySource !== 'none' ||
+    hasApiKeyEnvVar ||
+    using3P
 
   // Determine auth method
   let authMethod: string = 'none'
-  if (using3P) {
+  if (joyshipActive) {
+    authMethod = 'joyship_oauth'
+  } else if (using3P) {
     authMethod = 'third_party'
   } else if (authTokenSource === 'claude.ai') {
     authMethod = 'claude.ai'
@@ -260,6 +273,25 @@ export async function authStatus(opts: {
   }
 
   if (opts.text) {
+    if (joyshipActive && joyshipInfo) {
+      process.stdout.write('Auth method: Joyship OAuth\n')
+      process.stdout.write(`Email: ${joyshipInfo.user.email}\n`)
+      process.stdout.write(
+        `Organization: ${joyshipInfo.organization.name} (${joyshipInfo.organization.role})\n`,
+      )
+      process.stdout.write(
+        `Gateway: ${getJoyshipGatewayBaseUrlForActiveSession()}\n`,
+      )
+      process.stdout.write(
+        `Access token expires: ${new Date(joyshipInfo.expiresAt).toISOString()}\n`,
+      )
+      if (joyshipInfo.refreshIdleExpiresAt) {
+        process.stdout.write(
+          `Session idle expires: ${new Date(joyshipInfo.refreshIdleExpiresAt).toISOString()}\n`,
+        )
+      }
+      process.exit(0)
+    }
     const properties = [
       ...buildAccountProperties(),
       ...buildAPIProviderProperties(),
@@ -306,7 +338,14 @@ export async function authStatus(opts: {
     if (resolvedApiKeySource) {
       output.apiKeySource = resolvedApiKeySource
     }
-    if (authMethod === 'claude.ai') {
+    if (authMethod === 'joyship_oauth' && joyshipInfo) {
+      output.email = joyshipInfo.user.email
+      output.orgId = joyshipInfo.organization.id
+      output.orgName = joyshipInfo.organization.name
+      output.orgRole = joyshipInfo.organization.role
+      output.gatewayBaseUrl = getJoyshipGatewayBaseUrlForActiveSession()
+      output.expiresAt = new Date(joyshipInfo.expiresAt).toISOString()
+    } else if (authMethod === 'claude.ai') {
       output.email = oauthAccount?.emailAddress ?? null
       output.orgId = oauthAccount?.organizationUuid ?? null
       output.orgName = oauthAccount?.organizationName ?? null
@@ -325,6 +364,6 @@ export async function authLogout(): Promise<void> {
     process.stderr.write('Failed to log out.\n')
     process.exit(1)
   }
-  process.stdout.write('Successfully logged out from your Anthropic account.\n')
+  process.stdout.write('Successfully logged out from your account.\n')
   process.exit(0)
 }

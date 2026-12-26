@@ -1,3 +1,4 @@
+import type { APIError as AnthropicAPIError } from '@anthropic-ai/sdk'
 import type { BetaToolUnion } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import type { SystemPrompt } from '../../../utils/systemPromptType.js'
 import type {
@@ -14,6 +15,17 @@ import type {
   ChatCompletionCreateParamsStreaming,
 } from 'openai/resources/chat/completions/completions.mjs'
 import { getOpenAIClient } from './client.js'
+import {
+  JoyshipAuthExpiredError,
+  ensureFreshJoyshipAccessToken,
+  handleJoyship401Error,
+  isJoyshipAuthActive,
+} from '../../joyship/auth.js'
+import {
+  extractConnectionErrorDetails,
+  formatAPIError,
+} from '../errorUtils.js'
+import { isBuiltInOpenAIModel } from '../../../utils/model/configs.js'
 import { anthropicMessagesToOpenAI, resolveOpenAIModel, adaptOpenAIStreamToAnthropic, anthropicToolsToOpenAI, anthropicToolChoiceToOpenAI } from '@ant/model-provider'
 import { normalizeMessagesForAPI } from '../../../utils/messages.js'
 import { toolToAPISchema } from '../../../utils/api.js'
@@ -138,6 +150,20 @@ function assembleFinalAssistantOutputs(params: {
   return outputs
 }
 
+export function formatOpenAIError(
+  error: unknown,
+  useJoyshipAuth: boolean,
+): string {
+  const status = (error as { status?: number })?.status
+  const errorMessage =
+    error instanceof Error
+      ? formatAPIError(error as unknown as AnthropicAPIError)
+      : String(error)
+  return status === 402 && useJoyshipAuth
+    ? `Insufficient Joyship credits: ${errorMessage}. Add credits at https://joyship.org.`
+    : `API Error: ${errorMessage}`
+}
+
 /**
  * OpenAI-compatible query path. Converts Anthropic-format messages/tools to
  * OpenAI format, calls the OpenAI-compatible endpoint, and converts the
@@ -155,6 +181,7 @@ export async function* queryModelOpenAI(
   StreamEvent | AssistantMessage | SystemAPIErrorMessage,
   void
 > {
+  let useJoyshipAuth = false
   try {
     // 1. Resolve model name
     const openaiModel = resolveOpenAIModel(options.model)
@@ -276,12 +303,19 @@ export async function* queryModelOpenAI(
     const { upperLimit } = getModelMaxOutputTokens(openaiModel)
     const maxTokens = resolveOpenAIMaxTokens(upperLimit, options.maxOutputTokensOverride)
 
-    // 11. Get client
-    const client = getOpenAIClient({
+    // 11. Refresh Joyship OAuth token if active and get client
+    useJoyshipAuth =
+      isBuiltInOpenAIModel(options.model) && isJoyshipAuthActive()
+    const joyshipAccessToken = useJoyshipAuth
+      ? await ensureFreshJoyshipAccessToken()
+      : null
+
+    let client = getOpenAIClient({
       maxRetries: 1,
       fetchOverride: options.fetchOverride as unknown as typeof fetch,
       source: options.querySource,
       model: options.model,
+      ...(joyshipAccessToken ? { joyshipAccessToken } : {}),
     })
 
     logForDebugging(
@@ -303,10 +337,39 @@ export async function* queryModelOpenAI(
       temperatureOverride: options.temperatureOverride,
       effortValue,
     })
-    const stream = await client.chat.completions.create(
-      requestBody,
-      { signal },
-    )
+
+    let stream: Stream<any>
+    try {
+      stream = await client.chat.completions.create(
+        requestBody,
+        { signal },
+      )
+    } catch (createErr) {
+      const status = (createErr as { status?: number })?.status
+      if (status === 401 && useJoyshipAuth && joyshipAccessToken) {
+        const refreshed = await handleJoyship401Error(joyshipAccessToken)
+        if (!refreshed) {
+          throw new JoyshipAuthExpiredError()
+        }
+        const nextToken = await ensureFreshJoyshipAccessToken()
+        if (!nextToken) {
+          throw new JoyshipAuthExpiredError()
+        }
+        client = getOpenAIClient({
+          maxRetries: 1,
+          fetchOverride: options.fetchOverride as unknown as typeof fetch,
+          source: options.querySource,
+          model: options.model,
+          joyshipAccessToken: nextToken,
+        })
+        stream = await client.chat.completions.create(
+          requestBody,
+          { signal },
+        )
+      } else {
+        throw createErr
+      }
+    }
 
     // 12. Convert OpenAI stream to Anthropic events, then process into
     //     AssistantMessage + StreamEvent (matching the Anthropic path behavior)
@@ -446,11 +509,28 @@ export async function* queryModelOpenAI(
       }
     }
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error)
-    logForDebugging(`[OpenAI] Error: ${errorMessage}`, { level: 'error' })
+    if (error instanceof JoyshipAuthExpiredError) {
+      yield createAssistantAPIErrorMessage({
+        content: error.message,
+        apiError: 'authentication_failed',
+        error: error as unknown as SDKAssistantMessageError,
+      })
+      return
+    }
+    const status = (error as { status?: number })?.status
+    const formatted = formatOpenAIError(error, useJoyshipAuth)
+    const connectionDetails = extractConnectionErrorDetails(error)
+    if (connectionDetails && !(status && status >= 400)) {
+      const sslLabel = connectionDetails.isSSLError ? ' (SSL error)' : ''
+      logForDebugging(
+        `[OpenAI] Connection error details: code=${connectionDetails.code}${sslLabel}, message=${connectionDetails.message}`,
+        { level: 'error' },
+      )
+    }
+    logForDebugging(`[OpenAI] Error: ${formatted}`, { level: 'error' })
     yield createAssistantAPIErrorMessage({
-      content: `API Error: ${errorMessage}`,
-      apiError: 'api_error',
+      content: formatted,
+      apiError: status === 401 ? 'authentication_failed' : 'api_error',
       error: (error instanceof Error ? error : new Error(String(error))) as unknown as SDKAssistantMessageError,
     })
   }
