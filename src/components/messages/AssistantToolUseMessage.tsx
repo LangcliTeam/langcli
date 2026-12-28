@@ -16,6 +16,7 @@ import {
 import type { ProgressMessage } from '../../types/message.js'
 import { useIsClassifierChecking } from '../../utils/classifierApprovalsHook.js'
 import { logError } from '../../utils/log.js'
+import { findOrchestratorBuiltInTool } from '../../utils/orchestratorTools.js'
 import type { buildMessageLookups } from '../../utils/messages.js'
 import { MessageResponse } from '../MessageResponse.js'
 import { useSelectedMessageBg } from '../messageActions.js'
@@ -83,7 +84,9 @@ export function AssistantToolUseMessage({
   // render past the shimmer tick → abort → infinite retry (#21605).
   const parsed = useMemo(() => {
     if (!tools) return null
-    const tool = findToolByName(tools, param.name)
+    const tool =
+      findToolByName(tools, param.name) ??
+      findOrchestratorBuiltInTool(param.name)
     if (!tool) return null
     const input = tool.inputSchema.safeParse(param.input)
     const data = input.success ? input.data : undefined

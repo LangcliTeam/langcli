@@ -150,7 +150,7 @@ export async function resumeAgentBackground({
   // Resolve model for analytics metadata (runAgent resolves its own internally)
   const resolvedAgentModel = getAgentModel(
     selectedAgent.model,
-    toolUseContext.options.mainLoopModel,
+    toolUseContext,
     undefined,
     permissionMode,
   )

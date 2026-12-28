@@ -1,0 +1,164 @@
+---
+title: "max_tokens 截断恢复机制 - 输出超限时会发生什么"
+description: "解析 Claude Code 在模型响应被 max_tokens 截断时的处理链路：从流式解析、错误扣留，到三级自动恢复策略，最终才把错误暴露给用户。"
+keywords: ["max_tokens", "输出超限", "stop_reason", "恢复重试", "max_output_tokens"]
+---
+
+## 问题场景
+
+假设用户选择 Claude Opus 4.8，模型流式响应末尾返回：
+
+```json
+{"type":"message_delta","delta":{"stop_reason":"max_tokens", ...}}
+```
+
+这意味着模型输出**还没有自然结束**（不是 `end_turn`），而是撞到了输出 token 上限被强行截断。
+
+Langcli 对此**不是直接报错**，而是走一条隐藏的"自愈"链路。下面分三层说明。
+
+## 第 1 层：流式解析（`claude.ts`）
+
+`stop_reason` 在流式响应的 `message_delta` 事件里才确定，所以要**回写**到最后一条已 yield 的 assistant 消息上：
+
+```typescript
+// claude.ts:2325-2331
+stopReason = part.delta.stop_reason
+
+const lastMsg = newMessages.at(-1)
+if (lastMsg) {
+  lastMsg.message.usage = usage
+  lastMsg.message.stop_reason = stopReason
+}
+```
+
+> 注意：这里是**直接属性修改**，而非对象替换（`{ ...lastMsg.message }`）。因为 transcript 写队列持有 `message.message` 的引用，替换对象会导致队列里的引用丢失。详见 [streaming.mdx](./streaming.mdx)。
+
+紧接着命中 `max_tokens` 分支（claude.ts:2349）：
+
+- 打点 `tengu_max_tokens_reached`
+- `yield` 一条带 `apiError: 'max_output_tokens'` 的 assistant 错误消息：
+
+```typescript
+// claude.ts:2349-2360
+if (stopReason === 'max_tokens') {
+  logEvent('tengu_max_tokens_reached', { max_tokens: maxOutputTokens })
+  yield createAssistantAPIErrorMessage({
+    content: `${API_ERROR_MESSAGE_PREFIX}: Claude's response exceeded the ${
+      maxOutputTokens
+    } output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.`,
+    apiError: 'max_output_tokens',
+    error: 'max_output_tokens',
+  })
+}
+```
+
+关键点：这条错误**不会直接冒泡给用户**。
+
+## 第 2 层：错误扣留（`query.ts`）
+
+`isWithheldMaxOutputTokens`（query.ts:175）识别出这是一条 `max_output_tokens` 错误，流式循环会**先把它扣住**，不交给 SDK / UI：
+
+```typescript
+// query.ts:175-179
+function isWithheldMaxOutputTokens(
+  msg: Message | StreamEvent | undefined,
+): msg is AssistantMessage {
+  return msg?.type === 'assistant' && msg.apiError === 'max_output_tokens'
+}
+```
+
+**为什么扣留？** 代码注释写得清楚：提前泄漏会让 cowork / desktop 这类"看到 `error` 字段就终止会话"的调用方误杀——恢复循环明明还能继续跑，但已经没人在监听了。
+
+## 第 3 层：三级恢复策略（`query.ts:1191` 起）
+
+命中被扣留的错误后，按如下顺序尝试恢复：
+
+### 1. 静默升档（query.ts:1204）
+
+如果这次用的是**默认 8K 输出上限**，且用户没设 `CLAUDE_CODE_MAX_OUTPUT_TOKENS`、也没有 override，就把上限提升到 `ESCALATED_MAX_TOKENS`（64K），**不插入任何提示消息**，直接重试。
+
+```typescript
+// query.ts:1204-1224
+if (
+  maxOutputTokensOverride === undefined &&
+  !process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS
+) {
+  logEvent('tengu_max_tokens_escalate', { escalatedTo: ESCALATED_MAX_TOKENS })
+  state = { /* ... */ maxOutputTokensOverride: ESCALATED_MAX_TOKENS,
+            transition: { reason: 'max_output_tokens_escalate' } }
+  continue
+}
+```
+
+### 2. 注入续写消息（query.ts:1226）
+
+升档已用过，且 `maxOutputTokensRecoveryCount < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT`（= 3，query.ts:164）时，插入一条 `isMeta` 的 user 消息，让模型从被截断处接着写：
+
+```typescript
+// query.ts:1226-1232
+const recoveryMessage = createUserMessage({
+  content:
+    `Output token limit hit. Resume directly — no apology, no recap of what you were doing. ` +
+    `Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.`,
+  isMeta: true,
+})
+```
+
+最多重试 **3 次**。
+
+### 3. 恢复耗尽（query.ts:1257）
+
+三次都没救回来，才把那条被扣留的错误真正交出去：
+
+```typescript
+// query.ts:1257-1258
+// Recovery exhausted — surface the withheld error now.
+yield lastMessage
+```
+
+随后 `isApiErrorMessage` 命中（query.ts:1265），**跳过 stop hooks**——避免 `error → hook blocking → retry → error → …` 的死循环——以 `{ reason: 'completed' }` 结束这一轮。
+
+## 恢复路径状态机
+
+```
+message_delta(stop_reason="max_tokens")
+        │
+        ▼
+yield 错误消息(apiError="max_output_tokens")
+        │
+        ▼
+isWithheldMaxOutputTokens ? ── 扣留，不泄露给 UI
+        │
+        ├─(a) 用的是默认 8K 且无 override ─► 升档到 64K，静默重试
+        │
+        ├─(b) 升档已用 & 重试 < 3 ─► 注入 "Resume directly…" meta 消息，重试
+        │
+        └─(c) 重试耗尽(≥3) ─► yield 扣留的错误 → 跳过 stop hooks → 结束
+```
+
+## 相关：上下文窗口超限
+
+`model_context_window_exceeded` 复用同一条恢复路径（claude.ts:2362）。从模型视角看，两者都意味着"响应被切断，从断点继续"，所以共用 `max_output_tokens` 的恢复逻辑。
+
+| 场景 | stop_reason | 处理方式 |
+|------|------------|----------|
+| **输出超限** | `max_tokens` | 升档 / 续写恢复，最终提示 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` |
+| **上下文窗口超限** | `model_context_window_exceeded` | 复用 max_output_tokens 恢复路径 |
+
+## 一句话总结
+
+对 Opus 4.8 来说，`max_tokens` 不是直接报错，而是触发一条隐藏的自愈链：**先偷偷把输出上限从 8K 抬到 64K 重试 → 不行就最多 3 次让模型接着写 → 全失败才把 "response exceeded output token maximum" 错误显示给用户**，并提示可设 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 改变上限。
+
+## 相关源码位置
+
+| 位置 | 作用 |
+|------|------|
+| `src/services/api/claude.ts:2325` | 从 `message_delta` 读取 `stop_reason` 并回写最后一条消息 |
+| `src/services/api/claude.ts:2349` | 命中 `max_tokens`，yield `max_output_tokens` 错误消息 |
+| `src/services/api/claude.ts:2362` | `model_context_window_exceeded` 复用同一恢复路径 |
+| `src/query.ts:175` | `isWithheldMaxOutputTokens` — 错误扣留判定 |
+| `src/query.ts:164` | `MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3` |
+| `src/query.ts:1204` | 静默升档到 `ESCALATED_MAX_TOKENS`（64K） |
+| `src/query.ts:1226` | 注入续写 meta 消息，最多重试 3 次 |
+| `src/query.ts:1257` | 恢复耗尽，释放扣留的错误 |
+| `src/query.ts:1265` | API 错误消息跳过 stop hooks，避免死循环 |

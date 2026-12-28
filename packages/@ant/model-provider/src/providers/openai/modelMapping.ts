@@ -43,7 +43,7 @@ export function resolveOpenAIModel(anthropicModel: string): string {
     return process.env.OPENAI_MODEL
   }
 
-  const cleanModel = customModel.replace(/\[1m\]$/, '')
+  const cleanModel = customModel.replace(/\[[12]m\]$/i, '')
 
   const family = getModelFamily(cleanModel)
   if (family) {

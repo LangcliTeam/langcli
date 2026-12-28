@@ -57,10 +57,16 @@ import {
   useAppStateStore,
 } from '../../state/AppState.js'
 import { ModelPicker } from '../ModelPicker.js'
+import type { EffortLevel } from '../../utils/effort.js'
 import {
   modelDisplayString,
   isOpus1mMergeEnabled,
 } from '../../utils/model/model.js'
+import {
+  type ModelSelectionDraft,
+  type OrchestratorEdits,
+  saveModelSelection,
+} from '../../utils/model/modelSelection.js'
 import { isBilledAsExtraUsage } from '../../utils/extraUsage.js'
 import { ClaudeMdExternalIncludesDialog } from '../ClaudeMdExternalIncludesDialog.js'
 import {
@@ -124,7 +130,8 @@ type Props = {
   ) => void
   context: LocalJSXCommandContext
   setTabsHidden: (hidden: boolean) => void
-  onIsSearchModeChange?: (inSearchMode: boolean) => void
+  pendingModel: ModelSelectionDraft | undefined
+  setPendingModel: (selection: ModelSelectionDraft) => void
   contentHeight?: number
 }
 
@@ -172,7 +179,8 @@ export function Config({
   onClose,
   context,
   setTabsHidden,
-  onIsSearchModeChange,
+  pendingModel,
+  setPendingModel,
   contentHeight,
 }: Props): React.ReactNode {
   const { headerFocused, focusHeader } = useTabHeaderFocus()
@@ -202,7 +210,9 @@ export function Config({
   // Fallback calc for standalone rendering (tests).
   const paneCap = contentHeight ?? Math.min(Math.floor(rows * 0.8), 30)
   const maxVisible = Math.max(5, paneCap - 10)
-  const mainLoopModel = useAppState(s => s.mainLoopModel)
+  const savedModel = useAppState(s => s.mainLoopModel)
+  const [modelSaveError, setModelSaveError] = useState<string>()
+  const mainLoopModel = pendingModel ? pendingModel.model : savedModel
   const verbose = useAppState(s => s.verbose)
   const thinkingEnabled = useAppState(s => s.thinkingEnabled)
   const isFastMode = useAppState(s =>
@@ -228,7 +238,11 @@ export function Config({
       : false
   /* eslint-enable @typescript-eslint/no-require-imports */
   const setAppState = useSetAppState()
-  const [changes, setChanges] = useState<{ [key: string]: unknown }>({})
+  const [changes, setChanges] = useState<{ [key: string]: unknown }>(() =>
+    pendingModel
+      ? { model: modelDisplayString(pendingModel.model) }
+      : {},
+  )
   const initialThinkingEnabled = React.useRef(thinkingEnabled)
   // Per-source settings snapshots for revert-on-escape. getInitialSettings()
   // returns merged-across-sources which can't tell us what to delete vs
@@ -248,8 +262,6 @@ export function Config({
   const [initialAppState] = useState(() => {
     const s = store.getState()
     return {
-      mainLoopModel: s.mainLoopModel,
-      mainLoopModelForSession: s.mainLoopModelForSession,
       verbose: s.verbose,
       thinkingEnabled: s.thinkingEnabled,
       fastMode: s.fastMode,
@@ -271,6 +283,7 @@ export function Config({
   const isDirty = React.useRef(false)
   const [showThinkingWarning, setShowThinkingWarning] = useState(false)
   const [showSubmenu, setShowSubmenu] = useState<SubMenu | null>(null)
+  const [inModelInlinePanel, setInModelInlinePanel] = useState(false)
   const {
     query: searchQuery,
     setQuery: setSearchQuery,
@@ -283,14 +296,6 @@ export function Config({
     // double-action (delete-char + exit-pending).
     passthroughCtrlKeys: ['c', 'd'],
   })
-
-  // Tell the parent when Config's own Esc handler is active so Settings cedes
-  // confirm:no. Only true when search mode owns the keyboard — not when the
-  // tab header is focused (then Settings must handle Esc-to-close).
-  const ownsEsc = isSearchMode && !headerFocused
-  React.useEffect(() => {
-    onIsSearchModeChange?.(ownsEsc)
-  }, [ownsEsc, onIsSearchModeChange])
 
   const isConnectedToIde = hasAccessToIDEExtensionDiffFeature(
     context.options.mcpClients,
@@ -306,7 +311,11 @@ export function Config({
 
   const autoUpdaterDisabledReason = getAutoUpdaterDisabledReason()
 
-  function onChangeMainModelConfig(value: string | null): void {
+  function onChangeMainModelConfig(
+    value: string | null,
+    effort?: EffortLevel,
+    orchestratorEdits?: OrchestratorEdits,
+  ): void {
     const previousModel = mainLoopModel
     logEvent('tengu_config_model_changed', {
       from_model:
@@ -314,11 +323,9 @@ export function Config({
       to_model:
         value as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
-    setAppState(prev => ({
-      ...prev,
-      mainLoopModel: value,
-      mainLoopModelForSession: null,
-    }))
+    // Esc discards this draft, even if Config unmounts during a tab switch.
+    setPendingModel({ model: value, effort, orchestrator: orchestratorEdits })
+    setModelSaveError(undefined)
     setChanges(prev => {
       const valStr =
         modelDisplayString(value) +
@@ -437,10 +444,10 @@ export function Config({
                 fastMode: enabled ? true : undefined,
               })
               if (enabled) {
+                setPendingModel({ model: getFastModeModel() })
+                setModelSaveError(undefined)
                 setAppState(prev => ({
                   ...prev,
-                  mainLoopModel: getFastModeModel(),
-                  mainLoopModelForSession: null,
                   fastMode: true,
                 }))
                 setChanges(prev => ({
@@ -1288,13 +1295,25 @@ export function Config({
     [maxVisible],
   )
 
-  // Enter: keep all changes (already persisted by onChange handlers), close
-  // with a summary of what changed.
+  // Only the outer Enter commits a pending model and its explicit edits.
   const handleSaveAndClose = useCallback(() => {
     // Submenu handling: each submenu has its own Enter/Esc — don't close
     // the whole panel while one is open.
     if (showSubmenu !== null) {
       return
+    }
+    if (pendingModel) {
+      const selection = saveModelSelection(
+        pendingModel.model,
+        store.getState(),
+        pendingModel.orchestrator,
+        pendingModel.effort,
+      )
+      if ('error' in selection) {
+        setModelSaveError(selection.error)
+        return
+      }
+      setAppState(prev => ({ ...prev, ...selection }))
     }
     // Log any changes that were made
     // TODO: Make these proper messages
@@ -1457,7 +1476,9 @@ export function Config({
     showSubmenu,
     changes,
     globalConfig,
-    mainLoopModel,
+    pendingModel,
+    store,
+    setAppState,
     currentOutputStyle,
     currentLanguage,
     settingsData?.autoUpdatesChannel,
@@ -1523,8 +1544,6 @@ export function Config({
     const ia = initialAppState
     setAppState(prev => ({
       ...prev,
-      mainLoopModel: ia.mainLoopModel,
-      mainLoopModelForSession: ia.mainLoopModelForSession,
       verbose: ia.verbose,
       thinkingEnabled: ia.thinkingEnabled,
       fastMode: ia.fastMode,
@@ -1569,7 +1588,7 @@ export function Config({
   // wins — otherwise Escape in search would jump straight to revert+close.
   useKeybinding('confirm:no', handleEscape, {
     context: 'Settings',
-    isActive: showSubmenu === null && !isSearchMode && !headerFocused,
+    isActive: showSubmenu === null && (!isSearchMode || headerFocused),
   })
   // Save-and-close fires on Enter only when not in search mode (Enter there
   // exits search to the list — see the isSearchMode branch in handleKeyDown).
@@ -1827,13 +1846,17 @@ export function Config({
         <>
           <ModelPicker
             initial={mainLoopModel}
-            onSelect={(model, _effort) => {
-              isDirty.current = true
-              onChangeMainModelConfig(model)
+            initialEffort={pendingModel?.effort}
+            initialOrchestratorEdits={pendingModel?.orchestrator}
+            onInlinePanelActiveChange={setInModelInlinePanel}
+            onSelect={(model, effort, orchestratorEdits) => {
+              onChangeMainModelConfig(model, effort, orchestratorEdits)
+              setInModelInlinePanel(false)
               setShowSubmenu(null)
               setTabsHidden(false)
             }}
             onCancel={() => {
+              setInModelInlinePanel(false)
               setShowSubmenu(null)
               setTabsHidden(false)
             }}
@@ -1845,23 +1868,25 @@ export function Config({
                 : false
             }
           />
-          <Text dimColor>
-            <Byline>
-              <KeyboardShortcutHint shortcut="Enter" action="confirm" />
-              <ConfigurableShortcutHint
-                action="confirm:no"
-                context="Confirmation"
-                fallback="Esc"
-                description="cancel"
-              />
-            </Byline>
-          </Text>
+          {!inModelInlinePanel && (
+            <Text dimColor>
+              <Byline>
+                <KeyboardShortcutHint shortcut="Enter" action="confirm" />
+                <ConfigurableShortcutHint
+                  action="confirm:no"
+                  context="Confirmation"
+                  fallback="Esc"
+                  description="cancel"
+                />
+              </Byline>
+            </Text>
+          )}
         </>
       ) : showSubmenu === 'TeammateModel' ? (
         <>
           <ModelPicker
             initial={globalConfig.teammateDefaultModel ?? null}
-            skipSettingsWrite
+            allowOrchestrator={false}
             headerText="Default model for newly spawned teammates. The leader can override via the tool call's model parameter."
             onSelect={(model, _effort) => {
               setShowSubmenu(null)
@@ -2236,6 +2261,7 @@ export function Config({
               </>
             )}
           </Box>
+          {modelSaveError && <Text color="error">{modelSaveError}</Text>}
           {headerFocused ? (
             <Text dimColor>
               <Byline>

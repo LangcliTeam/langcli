@@ -3,8 +3,17 @@ import { CONTEXT_1M_BETA_HEADER } from '../constants/betas.js'
 import { getGlobalConfig } from './config.js'
 import { isEnvTruthy } from './envUtils.js'
 import { getCanonicalName } from './model/model.js'
+import { stripModelContextSuffix } from './model/configs.js'
 import { resolveAntModel } from './model/antModels.js'
 import { getModelCapability } from './model/modelCapabilities.js'
+import {
+  getOrchestratorEffectiveContextWindow,
+  isOrchestratorModel,
+  normalizeOrchestratorConfig,
+  type OrchestratorConfig,
+  resolveConcreteModelForOrchestrator,
+} from './orchestrator.js'
+import { getSettings_DEPRECATED } from './settings/settings.js'
 
 // Model context window size (200k tokens for all models right now)
 export const MODEL_CONTEXT_WINDOW_DEFAULT = 200_000
@@ -52,6 +61,7 @@ export function modelSupports1M(model: string): boolean {
 export function getContextWindowForModel(
   model: string,
   betas?: string[],
+  orchestratorConfigOverride?: OrchestratorConfig,
 ): number {
   // Allow override via environment variable (ant-only)
   // This takes precedence over all other context window resolution, including 1M detection,
@@ -65,6 +75,16 @@ export function getContextWindowForModel(
     if (!isNaN(override) && override > 0) {
       return override
     }
+  }
+
+  // Orchestrator spans two models — use the smaller window for compaction safety.
+  if (isOrchestratorModel(model)) {
+    const config = orchestratorConfigOverride
+      ? normalizeOrchestratorConfig(orchestratorConfigOverride)
+      : normalizeOrchestratorConfig(getSettings_DEPRECATED()?.orchestrator)
+    return getOrchestratorEffectiveContextWindow(config, m =>
+      getContextWindowForModel(m, betas),
+    )
   }
 
   // [1m] suffix — explicit client-side opt-in, respected over all detection
@@ -153,6 +173,14 @@ export function getModelMaxOutputTokens(model: string): {
 } {
   let defaultTokens: number
   let upperLimit: number
+
+  if (isOrchestratorModel(model)) {
+    model = resolveConcreteModelForOrchestrator(
+      model,
+      getSettings_DEPRECATED()?.orchestrator,
+    )
+  }
+  model = stripModelContextSuffix(model)
 
   if (process.env.USER_TYPE === 'ant') {
     const antModel = resolveAntModel(model.toLowerCase())
@@ -261,10 +289,15 @@ const CONTEXT_WARNING_THRESHOLD = 0.9
 export function checkContextSwitchNeedsWarning(
   targetModel: string,
   currentContextTokens: number | null,
+  orchestratorConfigOverride?: OrchestratorConfig,
 ): { needsWarning: boolean; message?: string } {
-  // Only applies to limited-context models
+  // Every Orchestrator pair shares the smaller of the two context windows.
+  // The single-model warning still only applies to the limited-context list.
   const modelLower = targetModel.toLowerCase()
-  if (!MODELS_WITH_LIMITED_CONTEXT.some(m => modelLower.includes(m))) {
+  if (
+    !isOrchestratorModel(targetModel) &&
+    !MODELS_WITH_LIMITED_CONTEXT.some(m => modelLower.includes(m))
+  ) {
     return { needsWarning: false }
   }
 
@@ -273,7 +306,11 @@ export function checkContextSwitchNeedsWarning(
     return { needsWarning: false }
   }
 
-  const contextWindow = getContextWindowForModel(targetModel)
+  const contextWindow = getContextWindowForModel(
+    targetModel,
+    undefined,
+    orchestratorConfigOverride,
+  )
   const threshold = Math.floor(contextWindow * CONTEXT_WARNING_THRESHOLD)
 
   if (currentContextTokens >= threshold) {
@@ -281,10 +318,10 @@ export function checkContextSwitchNeedsWarning(
     return {
       needsWarning: true,
       message:
-        `Cannot switch to ${targetModel}: current conversation context ` +
-        `(${currentContextTokens.toLocaleString()} tokens, ${usedPercent}% of model's ` +
-        `${contextWindow.toLocaleString()} token limit) exceeds the safe threshold. ` +
-        `Start a new session or /compact before switching to this model.`,
+        `Run /compact before switching to ${targetModel}. ` +
+        `The conversation uses ${currentContextTokens.toLocaleString()} tokens ` +
+        `(${usedPercent}% of the ${contextWindow.toLocaleString()} token limit). ` +
+        `Switching requires less than ${CONTEXT_WARNING_THRESHOLD * 100}%. You can also start a new session.`,
     }
   }
 

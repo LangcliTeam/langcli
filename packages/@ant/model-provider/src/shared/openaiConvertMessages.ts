@@ -17,6 +17,13 @@ export interface ConvertMessagesOptions {
   /** When true, preserve thinking blocks as reasoning_content on assistant messages
    *  (required for DeepSeek thinking mode with tool calls). */
   enableThinking?: boolean
+  /** When false, omit reasoning_content entirely (both real thinking blocks and
+   *  placeholder spaces) for strict OpenAI endpoints (e.g. GPT-6.x). Defaults to true. */
+  includeReasoningContent?: boolean
+  /** When true (default), insert a single-space reasoning_content placeholder on
+   *  assistant messages without thinking blocks (required by DeepSeek/Kimi/GLM).
+   *  Set false for strict OpenAI endpoints (e.g. GPT-6.x). */
+  padEmptyReasoningContent?: boolean
 }
 
 /**
@@ -32,10 +39,12 @@ export interface ConvertMessagesOptions {
 export function anthropicMessagesToOpenAI(
   messages: (UserMessage | AssistantMessage)[],
   systemPrompt: SystemPrompt,
-  // options retained for API compatibility; thinking blocks are now always preserved
-  _options?: ConvertMessagesOptions,
+  options?: ConvertMessagesOptions,
 ): ChatCompletionMessageParam[] {
   const result: ChatCompletionMessageParam[] = []
+  const includeReasoningContent = options?.includeReasoningContent ?? true
+  const padEmptyReasoningContent =
+    includeReasoningContent && (options?.padEmptyReasoningContent ?? true)
 
   // Prepend system prompt as system message
   const systemText = systemPromptToText(systemPrompt)
@@ -52,7 +61,13 @@ export function anthropicMessagesToOpenAI(
         result.push(...convertInternalUserMessage(msg))
         break
       case 'assistant':
-        result.push(...convertInternalAssistantMessage(msg))
+        result.push(
+          ...convertInternalAssistantMessage(
+            msg,
+            includeReasoningContent,
+            padEmptyReasoningContent,
+          ),
+        )
         break
       default:
         break
@@ -195,6 +210,8 @@ function convertToolResult(
 
 function convertInternalAssistantMessage(
   msg: AssistantMessage,
+  includeReasoningContent: boolean,
+  padEmptyReasoningContent: boolean,
 ): ChatCompletionMessageParam[] {
   const content = msg.message.content
 
@@ -239,19 +256,21 @@ function convertInternalAssistantMessage(
         },
       })
     } else if (block.type === 'thinking') {
-      // DeepSeek thinking mode: always preserve reasoning_content.
-      // DeepSeek requires reasoning_content to be passed back in subsequent requests,
-      // especially when tool calls are involved (returns 400 if missing).
-      const thinkingText = (block as unknown as Record<string, unknown>)
-        .thinking
-      if (typeof thinkingText === 'string' && thinkingText) {
-        reasoningParts.push(thinkingText)
+      if (includeReasoningContent) {
+        // DeepSeek thinking mode: always preserve reasoning_content.
+        // DeepSeek requires reasoning_content to be passed back in subsequent requests,
+        // especially when tool calls are involved (returns 400 if missing).
+        const thinkingText = (block as unknown as Record<string, unknown>)
+          .thinking
+        if (typeof thinkingText === 'string' && thinkingText) {
+          reasoningParts.push(thinkingText)
+        }
       }
     }
     // Skip redacted_thinking, server_tool_use, etc.
   }
 
-  if (reasoningParts.length == 0) {
+  if (reasoningParts.length === 0 && padEmptyReasoningContent) {
     reasoningParts.push(" ");
   }
   const result: ChatCompletionAssistantMessageParam = {

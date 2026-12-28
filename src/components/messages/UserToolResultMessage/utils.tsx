@@ -1,6 +1,7 @@
 import type { ToolUseBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import { useMemo } from 'react'
 import { findToolByName, type Tool, type Tools } from '../../../Tool.js'
+import { findOrchestratorBuiltInTool } from '../../../utils/orchestratorTools.js'
 import type { buildMessageLookups } from '../../../utils/messages.js'
 
 export function useGetToolFromMessages(
@@ -13,7 +14,9 @@ export function useGetToolFromMessages(
     if (!toolUse) {
       return null
     }
-    const tool = findToolByName(tools, toolUse.name)
+    const tool =
+      findToolByName(tools, toolUse.name) ??
+      findOrchestratorBuiltInTool(toolUse.name)
     if (!tool) {
       return null
     }

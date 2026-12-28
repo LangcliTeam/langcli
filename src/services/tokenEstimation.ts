@@ -22,6 +22,8 @@ import {
   normalizeModelStringForAPI,
 } from '../utils/model/model.js'
 import { jsonStringify } from '../utils/slowOperations.js'
+import { resolveAllowedOrchestratorModel } from '../utils/model/modelAllowlist.js'
+import { getSettings_DEPRECATED } from '../utils/settings/settings.js'
 import { isToolReferenceBlock } from '../utils/toolSearch.js'
 import { getAPIMetadata, getExtraBodyParams } from './api/claude.js'
 import { getAnthropicClient } from './api/client.js'
@@ -143,7 +145,10 @@ export async function countMessagesTokensWithAPI(
 ): Promise<number | null> {
   return withTokenCountVCR(messages, tools, async () => {
     try {
-      const model = getMainLoopModel()
+      const model = resolveAllowedOrchestratorModel(
+        getMainLoopModel(),
+        getSettings_DEPRECATED()?.orchestrator,
+      )
       const betas = getModelBetas(model)
       const containsThinking = hasThinkingBlocks(messages)
 

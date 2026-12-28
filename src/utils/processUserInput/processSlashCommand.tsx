@@ -73,6 +73,7 @@ import {
   prepareUserContent,
 } from '../messages.js'
 import type { ModelAlias } from '../model/aliases.js'
+import { isOrchestratorModel } from '../orchestrator.js'
 import { parseToolListFromCLI } from '../permissions/permissionSetup.js'
 import { hasPermissionsToUseTool } from '../permissions/permissions.js'
 import {
@@ -1119,6 +1120,12 @@ async function getMessagesForPromptSlashCommand(
   imageContentBlocks: ContentBlockParam[] = [],
   uuid?: string,
 ): Promise<SlashCommandResult> {
+  // Both typed slash commands and inline Skill tool calls use this path.
+  // The role loop owns model and effort for the entire shared history,
+  // including the command_permissions attachment and any child agents.
+  const roleControlled = isOrchestratorModel(context.options.mainLoopModel)
+  const model = roleControlled ? undefined : command.model
+  const effort = roleControlled ? undefined : command.effort
   // In coordinator mode (main thread only), skip loading the full skill content
   // and permissions. The coordinator only has Agent + TaskStop tools, so the
   // skill content and allowedTools are useless. Instead, send a brief summary
@@ -1161,8 +1168,8 @@ async function getMessagesForPromptSlashCommand(
         createUserMessage({ content: summaryContent, isMeta: true }),
       ],
       shouldQuery: true,
-      model: command.model,
-      effort: command.effort,
+      model,
+      effort,
       command,
     }
   }
@@ -1247,7 +1254,7 @@ async function getMessagesForPromptSlashCommand(
     createAttachmentMessage({
       type: 'command_permissions',
       allowedTools: additionalAllowedTools,
-      model: command.model,
+      model,
     }),
   ]
 
@@ -1255,8 +1262,8 @@ async function getMessagesForPromptSlashCommand(
     messages,
     shouldQuery: true,
     allowedTools: additionalAllowedTools,
-    model: command.model,
-    effort: command.effort,
+    model,
+    effort,
     command,
   }
 }

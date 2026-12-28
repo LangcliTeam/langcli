@@ -25,6 +25,9 @@ export type EffortValue = EffortLevel | number
 // @[MODEL LAUNCH]: Add the new model to the allowlist if it supports the effort parameter.
 export function modelSupportsEffort(model: string): boolean {
   const m = model.toLowerCase()
+  if (m.trim() === 'orchestrator') {
+    return false
+  }
   if (isEnvTruthy(process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT)) {
     return true
   }
@@ -42,6 +45,7 @@ export function modelSupportsEffort(model: string): boolean {
     m.includes('deepseek-v4-pro') ||
     m.includes('glm-5.3') ||
     m.includes('glm-5.3-flash') ||
+    m.includes('kimi-k3.1-pro') ||
     m.includes('gpt-6.3-astra') ||
     m.includes('gpt-6.2-sol') ||
     m.includes('ring-2.6-1t')
@@ -128,6 +132,57 @@ export function modelSupportsXhighEffort(model: string): boolean {
     return true
   }
   return false
+}
+
+// DeepSeek V4.1 flash and Kimi K3.1 Pro officially support low/high/max only.
+export function modelSupportsMediumEffort(model: string): boolean {
+  const m = model.toLowerCase()
+  if (m.includes('kimi-k3.1-pro') || m.includes('deepseek-flash')) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Return the ordered effort levels actually supported by a model.
+ * Single source of truth for pickers, sliders, and list_models.
+ */
+export function getSupportedEffortLevels(model: string): EffortLevel[] {
+  if (!modelSupportsEffort(model)) {
+    return []
+  }
+  const levels: EffortLevel[] = ['low']
+  if (modelSupportsMediumEffort(model)) {
+    levels.push('medium')
+  }
+  levels.push('high')
+  if (modelSupportsXhighEffort(model)) {
+    levels.push('xhigh')
+  }
+  if (modelSupportsMaxEffort(model)) {
+    levels.push('max')
+  }
+  return levels
+}
+
+/**
+ * Clamp an effort level to the nearest level supported by the target model.
+ */
+export function clampEffortToSupported(
+  model: string,
+  level: EffortLevel,
+): EffortLevel {
+  const supported = getSupportedEffortLevels(model)
+  if (supported.length === 0) {
+    return 'high'
+  }
+  if (supported.includes(level)) {
+    return level
+  }
+  if (supported.includes('high')) {
+    return 'high'
+  }
+  return supported[supported.length - 1]!
 }
 
 export function isEffortLevel(value: string): value is EffortLevel {
@@ -225,6 +280,10 @@ export function resolveAppliedEffort(
   }
   const resolved =
     envOverride ?? appStateEffortValue ?? getDefaultEffortForModel(model)
+  // Models like Kimi K3.1 Pro and DeepSeek V4.1 flash only support 'low', 'high', and 'max'.
+  if (resolved === 'medium' && !modelSupportsMediumEffort(model)) {
+    return 'high'
+  }
   // API rejects 'xhigh' on pre-Opus-4.7 models — downgrade to 'high'.
   if (resolved === 'xhigh' && !modelSupportsXhighEffort(model)) {
     return 'high'

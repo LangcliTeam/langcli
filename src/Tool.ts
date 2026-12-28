@@ -11,6 +11,7 @@ import type { UUID } from 'crypto'
 import type { z } from 'zod/v4'
 import type { Command } from './commands.js'
 import type { CanUseToolFn } from './hooks/useCanUseTool.js'
+import type { OrchestratorPhase } from './utils/orchestrator.js'
 import type { ThinkingConfig } from './utils/thinking.js'
 
 export type ToolInputJSONSchema = {
@@ -163,6 +164,10 @@ export type ToolUseContext = {
     debug: boolean
     mainLoopModel: string
     tools: Tools
+    /** Phase of this tool batch, independent of subsequent UI state changes. */
+    orchestratorPhase?: OrchestratorPhase
+    /** Only set for a Planner batch subject to native plan approval. */
+    orchestratorPlanFilePath?: string
     verbose: boolean
     thinkingConfig: ThinkingConfig
     mcpClients: MCPServerConnection[]
@@ -774,6 +779,14 @@ const TOOL_DEFAULTS = {
     Promise.resolve({ behavior: 'allow', updatedInput: input }),
   toAutoClassifierInput: (_input?: unknown) => '',
   userFacingName: (_input?: unknown) => '',
+}
+
+/** An explicit classifier may allow some inputs. The default denies all. */
+export function hasReadOnlyCheck(tool: Tool): boolean {
+  return (
+    typeof tool.isReadOnly === 'function' &&
+    tool.isReadOnly !== TOOL_DEFAULTS.isReadOnly
+  )
 }
 
 // The defaults type is the ACTUAL shape of TOOL_DEFAULTS (optional params so

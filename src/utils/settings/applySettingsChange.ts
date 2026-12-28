@@ -2,6 +2,10 @@ import type { AppState } from '../../state/AppState.js'
 import { logForDebugging } from '../debug.js'
 import { updateHooksConfigSnapshot } from '../hooks/hooksConfigSnapshot.js'
 import {
+  normalizeOrchestratorConfig,
+  orchestratorConfigEquals,
+} from '../orchestrator.js'
+import {
   createDisabledBypassPermissionsContext,
   findOverlyBroadBashPermissions,
   isBypassPermissionsModeDisabled,
@@ -74,6 +78,13 @@ export function applySettingsChange(
     const prevEffort = prev.settings.effortLevel
     const newEffort = newSettings.effortLevel
     const effortChanged = prevEffort !== newEffort
+    const nextOrchestratorConfig = normalizeOrchestratorConfig(
+      newSettings.orchestrator,
+    )
+    const orchestratorChanged = !orchestratorConfigEquals(
+      prev.orchestratorConfig,
+      nextOrchestratorConfig,
+    )
 
     return {
       ...prev,
@@ -86,6 +97,9 @@ export function applySettingsChange(
       // be true and we'd wipe a session-scoped value held in effortValue.
       ...(effortChanged && newEffort !== undefined
         ? { effortValue: newEffort }
+        : {}),
+      ...(orchestratorChanged
+        ? { orchestratorConfig: nextOrchestratorConfig }
         : {}),
     }
   })

@@ -28,6 +28,7 @@ import {
 import type { ToolUseContext } from '../../Tool.js'
 import { buildTool, type ToolDef } from '../../Tool.js'
 import { getCwd } from '../../utils/cwd.js'
+import { isOrchestratorModel } from '../../utils/orchestrator.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../../utils/envUtils.js'
 import { getErrnoCode, isENOENT } from '../../utils/errors.js'
 import {
@@ -696,7 +697,7 @@ export const FileReadTool = buildTool({
           content =
             memoryFileFreshnessPrefix(data) +
             formatFileLines(data.file) +
-            (shouldIncludeFileReadMitigation()
+            (shouldIncludeFileReadMitigation(data)
               ? CYBER_RISK_MITIGATION_REMINDER
               : '')
         } else {
@@ -732,9 +733,15 @@ export const CYBER_RISK_MITIGATION_REMINDER =
 // Models where cyber risk mitigation should be skipped
 const MITIGATION_EXEMPT_MODELS = new Set(['claude-opus-5-5'])
 
-function shouldIncludeFileReadMitigation(): boolean {
-  const shortName = getCanonicalName(getMainLoopModel())
-  return !MITIGATION_EXEMPT_MODELS.has(shortName)
+// Remember the consuming query without adding presentation fields to the SDK
+// response. The global model can differ for SDK requests and subagents.
+const readModels = new WeakMap<object, string>()
+
+function shouldIncludeFileReadMitigation(data: object): boolean {
+  const model = readModels.get(data) ?? getMainLoopModel()
+  // Both roles consume the same history. No Executor is exempt, including
+  // when the Planner originally read the file.
+  return isOrchestratorModel(model) || !MITIGATION_EXEMPT_MODELS.has(getCanonicalName(model))
 }
 
 /**
@@ -1055,6 +1062,9 @@ async function callInner(
   }
   if (isAutoMemFile(fullFilePath)) {
     memoryFileMtimes.set(data, mtimeMs)
+  }
+  if (context.options?.mainLoopModel) {
+    readModels.set(data, context.options.mainLoopModel)
   }
 
   logFileOperation({

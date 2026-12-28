@@ -142,7 +142,7 @@ export function modelSupportsContextManagement(model: string): boolean {
 // @[MODEL LAUNCH]: Add the new model ID to this list if it supports structured outputs.
 export function modelSupportsStructuredOutputs(model: string): boolean {
   const canonical = getCanonicalName(model)
-  const provider = getAPIProvider()
+  const provider = getAPIProvider(model)
   // Structured outputs only supported on firstParty and Foundry (not Bedrock/Vertex yet)
   if (provider !== 'firstParty' && provider !== 'foundry') {
     return false
@@ -215,9 +215,10 @@ export function getToolSearchBetaHeader(): string {
  * These are betas that are only available on firstParty provider
  * and may not be supported by proxies or other providers.
  */
-export function shouldIncludeFirstPartyOnlyBetas(): boolean {
+export function shouldIncludeFirstPartyOnlyBetas(model?: string): boolean {
+  const provider = getAPIProvider(model)
   return (
-    (getAPIProvider() === 'firstParty' || getAPIProvider() === 'foundry') &&
+    (provider === 'firstParty' || provider === 'foundry') &&
     !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)
   )
 }
@@ -227,9 +228,9 @@ export function shouldIncludeFirstPartyOnlyBetas(): boolean {
  * GrowthBook never bucketed Foundry users into the rollout experiment — the
  * treatment data is firstParty-only.
  */
-export function shouldUseGlobalCacheScope(): boolean {
+export function shouldUseGlobalCacheScope(model?: string): boolean {
   return (
-    getAPIProvider() === 'firstParty' &&
+    getAPIProvider(model) === 'firstParty' &&
     !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)
   )
 }
@@ -237,8 +238,8 @@ export function shouldUseGlobalCacheScope(): boolean {
 export const getAllModelBetas = memoize((model: string): string[] => {
   const betaHeaders = []
   const isHaiku = getCanonicalName(model).includes('haiku')
-  const provider = getAPIProvider()
-  const includeFirstPartyOnlyBetas = shouldIncludeFirstPartyOnlyBetas()
+  const provider = getAPIProvider(model)
+  const includeFirstPartyOnlyBetas = shouldIncludeFirstPartyOnlyBetas(model)
 
   if (!isHaiku) {
     betaHeaders.push(CLAUDE_CODE_20250219_BETA_HEADER)

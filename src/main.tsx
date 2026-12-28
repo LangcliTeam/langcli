@@ -86,6 +86,10 @@ import {
   modelSupportsAdvisor,
 } from './utils/advisor.js'
 import { isAgentSwarmsEnabled } from './utils/agentSwarmsEnabled.js'
+import {
+  DEFAULT_ORCHESTRATOR_CONFIG,
+  normalizeOrchestratorConfig,
+} from './utils/orchestrator.js'
 import { count, uniq } from './utils/array.js'
 import { installAsciicastRecorder } from './utils/asciicast.js'
 import {
@@ -4048,11 +4052,20 @@ async function run(): Promise<CommanderCommand> {
 
       const initialState: AppState = {
         settings: getInitialSettings(),
+        currentContextTokens: null,
         tasks: {},
         agentNameRegistry: new Map(),
         verbose: verbose ?? getGlobalConfig().verbose ?? true,
         mainLoopModel: initialMainLoopModel,
         mainLoopModelForSession: null,
+        orchestratorConfig: (() => {
+          try {
+            return normalizeOrchestratorConfig(getInitialSettings().orchestrator)
+          } catch {
+            return DEFAULT_ORCHESTRATOR_CONFIG
+          }
+        })(),
+        orchestratorPhase: undefined,
         isBriefOnly: initialIsBriefOnly,
         expandedView: getGlobalConfig().showSpinnerTree
           ? 'teammates'

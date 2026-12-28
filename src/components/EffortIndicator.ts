@@ -32,6 +32,8 @@ export function effortLevelToSymbol(level: EffortLevel): string {
       return EFFORT_MEDIUM
     case 'high':
       return EFFORT_HIGH
+    case 'xhigh':
+      return EFFORT_HIGH
     case 'max':
       return EFFORT_MAX
     default:

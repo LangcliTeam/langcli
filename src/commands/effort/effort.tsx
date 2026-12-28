@@ -15,6 +15,7 @@ import {
   resolveAppliedEffort,
   toPersistableEffort,
 } from '../../utils/effort.js'
+import { isOrchestratorModel } from '../../utils/orchestrator.js'
 import { updateSettingsForSource } from '../../utils/settings/settings.js'
 
 const COMMON_HELP_ARGS = ['help', '-h', '--help']
@@ -138,21 +139,37 @@ function ShowCurrentEffort({
 }): React.ReactNode {
   const effortValue = useAppState(s => s.effortValue)
   const model = useMainLoopModel()
+  if (isOrchestratorModel(model)) {
+    onDone(
+      'Orchestrator mode uses separate Planner and Executor efforts. Configure them in /model.',
+    )
+    return null
+  }
   const { message } = showCurrentEffort(effortValue, model)
   onDone(message)
   return null
 }
 
 function ApplyEffortAndClose({
-  result,
+  args,
   onDone,
 }: {
-  result: EffortCommandResult
+  args: string
   onDone: (result: string) => void
 }): React.ReactNode {
   const setAppState = useSetAppState()
-  const { effortUpdate, message } = result
+  const model = useMainLoopModel()
+  const hasApplied = React.useRef(false)
   React.useEffect(() => {
+    if (hasApplied.current) return
+    hasApplied.current = true
+    if (isOrchestratorModel(model)) {
+      onDone(
+        'Orchestrator mode uses separate Planner and Executor efforts. Configure them in /model.',
+      )
+      return
+    }
+    const { effortUpdate, message } = executeEffort(args)
     if (effortUpdate) {
       setAppState(prev => ({
         ...prev,
@@ -160,7 +177,7 @@ function ApplyEffortAndClose({
       }))
     }
     onDone(message)
-  }, [setAppState, effortUpdate, message, onDone])
+  }, [setAppState, args, model, onDone])
   return null
 }
 
@@ -182,6 +199,5 @@ export async function call(
     return <ShowCurrentEffort onDone={onDone} />
   }
 
-  const result = executeEffort(args)
-  return <ApplyEffortAndClose result={result} onDone={onDone} />
+  return <ApplyEffortAndClose args={args} onDone={onDone} />
 }

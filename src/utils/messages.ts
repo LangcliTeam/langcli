@@ -1820,6 +1820,182 @@ export function stripThinkingBlocks(messages: (UserMessage | AssistantMessage)[]
 }
 
 /**
+ * Remove only `thinking` blocks that lack a non-empty Anthropic signature
+ * (e.g. blocks produced by OpenAI-compatible adapters during Orchestrator
+ * handoffs), while preserving signed Claude thinking/redacted_thinking blocks.
+ */
+export function stripUnsignedThinkingBlocks(
+  messages: (UserMessage | AssistantMessage)[],
+): (UserMessage | AssistantMessage)[] {
+  return messages.map(msg => {
+    if (msg.type !== 'assistant') {
+      return msg
+    }
+    const assistantMsg = msg as AssistantMessage
+    const contentArr = Array.isArray(assistantMsg.message.content)
+      ? assistantMsg.message.content
+      : null
+    if (!contentArr) {
+      return msg
+    }
+    const filteredContent = contentArr.filter(block => {
+      if (typeof block === 'string' || block.type !== 'thinking') {
+        return true
+      }
+      const signature = (block as { signature?: unknown }).signature
+      return typeof signature === 'string' && signature.trim().length > 0
+    })
+    if (filteredContent.length === contentArr.length) {
+      return msg
+    }
+    const cleanedContent = filteredContent.filter(
+      (block: ContentBlock | ContentBlockParam | string) => {
+        // Restored transcripts can contain legacy string entries.
+        if (typeof block === 'string') return block.trim().length > 0
+        if (block.type === 'text') {
+          return typeof block.text === 'string' && block.text.trim().length > 0
+        }
+        return true
+      },
+    )
+    return {
+      ...assistantMsg,
+      message: {
+        ...assistantMsg.message,
+        content:
+          cleanedContent.length > 0
+            ? cleanedContent
+            : [{ type: 'text' as const, text: '(continued)', citations: [] }],
+      },
+    }
+  })
+}
+
+/**
+ * Sanitize tool_use.id and tool_result.tool_use_id values so every ID matches
+ * Anthropic's required `^[a-zA-Z0-9_-]+$` pattern (OpenAI-compatible models/proxies
+ * such as Moonshot/Kimi can emit IDs like `functions.Read:0` or `call:0`).
+ * Returns original references untouched when all IDs are already valid.
+ */
+export function sanitizeToolIdsForAnthropic(
+  messages: (UserMessage | AssistantMessage)[],
+): (UserMessage | AssistantMessage)[] {
+  const validPattern = /^[a-zA-Z0-9_-]+$/
+  const idMap = new Map<string, string>()
+  const usedIds = new Set<string>()
+
+  const getSanitizedId = (rawId: string): string => {
+    const cached = idMap.get(rawId)
+    if (cached !== undefined) return cached
+    if (validPattern.test(rawId) && !usedIds.has(rawId)) {
+      idMap.set(rawId, rawId)
+      usedIds.add(rawId)
+      return rawId
+    }
+    const base = rawId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'toolu_sanitized'
+    let candidate = base
+    let suffix = 2
+    while (usedIds.has(candidate)) {
+      candidate = `${base}_${suffix}`
+      suffix++
+    }
+    idMap.set(rawId, candidate)
+    usedIds.add(candidate)
+    return candidate
+  }
+
+  let anyMessageChanged = false
+  const result = messages.map(msg => {
+    const content = msg.message?.content
+    if (!Array.isArray(content)) return msg
+    let msgChanged = false
+    const nextContent = content.map(block => {
+      if (typeof block === 'string') return block
+      if (msg.type === 'assistant' && block.type === 'tool_use') {
+        const rawId = block.id
+        if (typeof rawId === 'string') {
+          const sanitized = getSanitizedId(rawId)
+          if (sanitized !== rawId) {
+            msgChanged = true
+            return { ...block, id: sanitized }
+          }
+        }
+      } else if (msg.type === 'user' && block.type === 'tool_result') {
+        const rawId = block.tool_use_id
+        if (typeof rawId === 'string') {
+          const sanitized = getSanitizedId(rawId)
+          if (sanitized !== rawId) {
+            msgChanged = true
+            return { ...block, tool_use_id: sanitized }
+          }
+        }
+      }
+      return block
+    })
+    if (!msgChanged) return msg
+    anyMessageChanged = true
+    return {
+      ...msg,
+      message: {
+        ...msg.message,
+        content: nextContent,
+      },
+    } as UserMessage | AssistantMessage
+  })
+
+  return anyMessageChanged ? result : messages
+}
+
+/**
+ * Returns true when the trailing tool_use/tool_result turn belongs to an
+ * assistant message that calls a tool without a leading thinking or
+ * redacted_thinking block. Anthropic rejects such turns with HTTP 400 when
+ * thinking is enabled (e.g. escalating back to Claude from an OpenAI Executor).
+ */
+export function hasTrailingUnthoughtToolUse(
+  messages: (UserMessage | AssistantMessage)[],
+): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]!
+    const content = msg.message?.content
+    if (msg.type === 'user') {
+      if (!Array.isArray(content)) {
+        return false
+      }
+      const hasToolResult = content.some(
+        block => typeof block !== 'string' && block.type === 'tool_result',
+      )
+      // Continue walking backwards even when normalizeMessagesForAPI merged
+      // sibling text (e.g. orchestratorTransitionNote) into the tool_result
+      // user message, since strict Anthropic endpoints still inspect the
+      // preceding assistant tool_use turn.
+      if (hasToolResult) {
+        continue
+      }
+      return false
+    }
+    if (msg.type === 'assistant') {
+      if (!Array.isArray(content) || content.length === 0) {
+        return false
+      }
+      const hasToolUse = content.some(
+        block => typeof block !== 'string' && block.type === 'tool_use',
+      )
+      if (!hasToolUse) {
+        return false
+      }
+      const firstBlock = content[0]
+      return !(
+        typeof firstBlock !== 'string' &&
+        (firstBlock?.type === 'thinking' ||
+          firstBlock?.type === 'redacted_thinking')
+      )
+    }
+  }
+  return false
+}
+
+/**
  * Does the content array have a tool_result block whose inner content
  * contains tool_reference (ToolSearch loaded tools)?
  */

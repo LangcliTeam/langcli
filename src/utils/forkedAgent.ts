@@ -27,6 +27,9 @@ import type { Message } from '../types/message.js'
 import { createChildAbortController } from './abortController.js'
 import { logForDebugging } from './debug.js'
 import { cloneFileStateCache } from './fileStateCache.js'
+import { resolveAllowedOrchestratorModel } from './model/modelAllowlist.js'
+import { isOrchestratorModel } from './orchestrator.js'
+import { withoutOrchestratorTools } from './orchestratorTools.js'
 import type { REPLHookContext } from './hooks/postSamplingHooks.js'
 import {
   createUserMessage,
@@ -461,7 +464,37 @@ export function createSubagentContext(
     openMessageSelector: undefined,
 
     // Fields that can be overridden or copied from parent
-    options: overrides?.options ?? parentContext.options,
+    options: (() => {
+      const baseOptions = overrides?.options ?? parentContext.options
+      const { mainLoopModel, refreshTools } = baseOptions
+      const tools = withoutOrchestratorTools(baseOptions.tools)
+      const parentState = isOrchestratorModel(mainLoopModel)
+        ? parentContext.getAppState()
+        : undefined
+      if (
+        !parentState &&
+        tools === baseOptions.tools &&
+        !refreshTools &&
+        !baseOptions.orchestratorPlanFilePath
+      ) return baseOptions
+      // A child runs its own loop without role transitions. Neither a fork
+      // nor a later MCP refresh should give it the parent's control tools.
+      return {
+        ...baseOptions,
+        tools,
+        refreshTools: refreshTools
+          ? () => withoutOrchestratorTools(refreshTools())
+          : undefined,
+        orchestratorPlanFilePath: undefined,
+        mainLoopModel: resolveAllowedOrchestratorModel(
+          mainLoopModel,
+          parentState?.orchestratorConfig,
+          parentContext.options.orchestratorPhase ??
+            parentState?.orchestratorPhase ??
+            'planning',
+        ),
+      }
+    })(),
     messages: overrides?.messages ?? parentContext.messages,
     // Generate new agentId for subagents (each subagent should have its own ID)
     agentId: overrides?.agentId ?? createAgentId(),

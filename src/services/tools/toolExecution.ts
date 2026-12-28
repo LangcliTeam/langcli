@@ -77,6 +77,10 @@ import {
   createUserMessage,
   withMemoryCorrectionHint,
 } from '../../utils/messages.js'
+import {
+  isPlannerToolCallAllowed,
+  PLANNER_READ_ONLY_MESSAGE,
+} from '../../utils/orchestratorTools.js'
 import type {
   PermissionDecisionReason,
   PermissionResult,
@@ -347,7 +351,9 @@ export async function* runToolUse(
   // If not found, check if it's a deprecated tool being called by alias
   // (e.g., old transcripts calling "KillShell" which is now an alias for "TaskStop")
   // Only fall back for tools where the name matches an alias, not the primary name
-  if (!tool) {
+  // Planner aliases must resolve within the phase's tool pool. A global
+  // fallback would bring back excluded tools such as Agent via "Task".
+  if (!tool && toolUseContext.options.orchestratorPhase !== 'planning') {
     const fallbackTool = findToolByName(getAllBaseTools(), toolName)
     // Only use fallback if the tool was found via alias (deprecated name)
     if (fallbackTool && fallbackTool.aliases?.includes(toolName)) {
@@ -680,10 +686,15 @@ async function checkPermissionsAndCallTool(
   }
 
   // Validate input values. Each tool has its own validation logic
-  const isValidCall = await tool.validateInput?.(
-    parsedInput.data,
-    toolUseContext,
-  )
+  const planning = toolUseContext.options.orchestratorPhase === 'planning'
+  const planFilePath = toolUseContext.options.orchestratorPlanFilePath
+  const plannerDenialMessage = planFilePath
+    ? 'In plan mode the Planner may only write or edit the current plan file. Use ExitPlanMode to request approval.'
+    : PLANNER_READ_ONLY_MESSAGE
+  const isValidCall =
+    planning && !isPlannerToolCallAllowed(tool, parsedInput.data, planFilePath)
+      ? { result: false, message: plannerDenialMessage, errorCode: 403 }
+      : await tool.validateInput?.(parsedInput.data, toolUseContext)
   if (isValidCall?.result === false) {
     logForDebugging(
       `${tool.name} tool validation error: ${isValidCall.message?.slice(0, 200)}`,
@@ -927,8 +938,37 @@ async function checkPermissionsAndCallTool(
     assistantMessage,
     toolUseID,
   )
-  const permissionDecision = resolved.decision
+  let permissionDecision = resolved.decision
   processedInput = resolved.input
+  if (permissionDecision.behavior === 'allow') {
+    if (permissionDecision.updatedInput !== undefined) {
+      processedInput = permissionDecision.updatedInput
+    }
+    // Keep the model's original file_path if it was only expanded for display.
+    // Preserve other hook/permission edits, even on a copy of the backfill.
+    if (
+      backfilledClone &&
+      processedInput !== callInput &&
+      typeof processedInput === 'object' &&
+      processedInput !== null &&
+      'file_path' in processedInput &&
+      'file_path' in callInput &&
+      processedInput.file_path === backfilledClone.file_path
+    ) {
+      callInput = { ...processedInput, file_path: callInput.file_path }
+    } else if (processedInput !== backfilledClone) {
+      callInput = processedInput
+    }
+    // Check the exact object passed to tool.call(). PreToolUse and permission
+    // handlers may replace a read-only input even when returning "allow".
+    if (planning && !isPlannerToolCallAllowed(tool, callInput, planFilePath)) {
+      permissionDecision = {
+        behavior: 'deny',
+        message: plannerDenialMessage,
+        decisionReason: { type: 'other', reason: plannerDenialMessage },
+      }
+    }
+  }
   const permissionDurationMs = Date.now() - permissionStart
   // In auto mode, canUseTool awaits the classifier (side_query) — if that's
   // slow the collapsed view shows "Running…" with no (Ns) tick since
@@ -1125,12 +1165,6 @@ async function checkPermissionsAndCallTool(
     ...mcpToolDetailsForAnalytics(tool.name, mcpServerType, mcpServerBaseUrl),
   })
 
-  // Use the updated input from permissions if provided
-  // (Don't overwrite if undefined - processedInput may have been modified by passthrough hooks)
-  if (permissionDecision.updatedInput !== undefined) {
-    processedInput = permissionDecision.updatedInput
-  }
-
   // Prepare tool parameters for logging in tool_result event.
   // Gated by OTEL_LOG_TOOL_DETAILS — tool parameters can contain sensitive
   // content (bash commands, MCP server names, etc.) so they're opt-in only.
@@ -1178,31 +1212,6 @@ async function checkPermissionsAndCallTool(
   const startTime = Date.now()
 
   startSessionActivity('tool_exec')
-  // If processedInput still points at the backfill clone, no hook/permission
-  // replaced it — pass the pre-backfill callInput so call() sees the model's
-  // original field values. Otherwise converge on the hook-supplied input.
-  // Permission/hook flows may return a fresh object derived from the
-  // backfilled clone (e.g. via inputSchema.parse). If its file_path matches
-  // the backfill-expanded value, restore the model's original so the tool
-  // result string embeds the path the model emitted — keeps transcript/VCR
-  // hashes stable. Other hook modifications flow through unchanged.
-  if (
-    backfilledClone &&
-    processedInput !== callInput &&
-    typeof processedInput === 'object' &&
-    processedInput !== null &&
-    'file_path' in processedInput &&
-    'file_path' in (callInput as Record<string, unknown>) &&
-    (processedInput as Record<string, unknown>).file_path ===
-      (backfilledClone as Record<string, unknown>).file_path
-  ) {
-    callInput = {
-      ...processedInput,
-      file_path: (callInput as Record<string, unknown>).file_path,
-    } as typeof processedInput
-  } else if (processedInput !== backfilledClone) {
-    callInput = processedInput
-  }
   try {
     const result = await tool.call(
       callInput,

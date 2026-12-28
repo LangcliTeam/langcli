@@ -13,6 +13,8 @@ import {
   isCompactBoundaryMessage,
 } from '../../utils/messages.js'
 import { getMainLoopModel } from '../../utils/model/model.js'
+import { resolveConcreteModelForOrchestrator } from '../../utils/orchestrator.js'
+import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 import { getSessionMemoryPath } from '../../utils/permissions/filesystem.js'
 import { processSessionStartHooks } from '../../utils/sessionStart.js'
 import { getTranscriptPath } from '../../utils/sessionStorage.js'
@@ -563,7 +565,10 @@ export async function trySessionMemoryCompaction(
 
     // Run session start hooks to restore CLAUDE.md and other context
     const hookResults = await processSessionStartHooks('compact', {
-      model: getMainLoopModel(),
+      model: resolveConcreteModelForOrchestrator(
+        getMainLoopModel(),
+        getSettings_DEPRECATED()?.orchestrator,
+      ),
     })
 
     // Get transcript path for the summary message

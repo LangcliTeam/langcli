@@ -130,6 +130,8 @@ async function* eventStream(events: BetaRawMessageStreamEvent[]) {
 async function runQueryModel(
   events: BetaRawMessageStreamEvent[],
   envOverrides: Record<string, string | undefined> = {},
+  tools: { name: string; isMcp?: boolean }[] = [],
+  hasPendingMcpServers = false,
 ) {
   // Wire events into the mocked stream adapter
   _nextEvents = events
@@ -142,9 +144,6 @@ async function runQueryModel(
   }
 
   try {
-    // We inline mock.module inside the try block.
-    // Bun resolves mock.module at the call site synchronously (hoisted),
-    // so we register once per test file, then re-import each time.
     const { queryModelOpenAI } = await import('../index.js')
 
     const assistantMessages: AssistantMessage[] = []
@@ -153,7 +152,7 @@ async function runQueryModel(
 
     const minimalOptions: any = {
       model: 'test-model',
-      tools: [],
+      hasPendingMcpServers,
       agents: [],
       querySource: 'main_loop',
       getToolPermissionContext: async () => ({
@@ -168,7 +167,7 @@ async function runQueryModel(
     for await (const item of queryModelOpenAI(
       [],
       { type: 'text', text: '' } as any,
-      [],
+      tools as any,
       new AbortController().signal,
       minimalOptions,
     )) {
@@ -201,6 +200,14 @@ let _toolSearchEnabled = false
 /** Captured arguments from the last chat.completions.create() call */
 let _lastCreateArgs: Record<string, any> | null = null
 
+beforeEach(() => {
+  _lastCreateArgs = null
+})
+
+afterEach(() => {
+  _toolSearchEnabled = false
+})
+
 mock.module('@ant/model-provider', () => ({
   resolveOpenAIModel: (m: string) => m,
   adaptOpenAIStreamToAnthropic: (_stream: any, _model: string) =>
@@ -229,17 +236,35 @@ mock.module('../../../../utils/envUtils.js', () => ({
     value === '0' || value === 'false' || value === 'no' || value === 'off',
 }))
 
-mock.module('../../../../services/analytics/growthbook.js', () => ({
-  getFeatureValue_CACHED_MAY_BE_STALE: (_key: string, fallback: unknown) =>
-    fallback,
+// Isolate the request adapter at its direct dependencies. Mocking the
+// bootstrap module breaks unrelated imports during LSP and auth startup.
+mock.module('../../../lsp/manager.js', () => ({
+  getInitializationStatus: () => ({ status: 'not-started' }),
 }))
 
-mock.module('src/bootstrap/state.js', () => ({
-  isReplBridgeActive: () => false,
+mock.module('../../../joyship/auth.js', () => ({
+  JoyshipAuthExpiredError: class extends Error {},
+  isJoyshipAuthActive: () => false,
+  ensureFreshJoyshipAccessToken: async () => null,
+  handleJoyship401Error: async () => null,
 }))
 
-mock.module('bun:bundle', () => ({
-  feature: () => false,
+mock.module('../../errorUtils.js', () => ({
+  extractConnectionErrorDetails: () => undefined,
+  formatAPIError: (e: Error) => e.message,
+}))
+
+mock.module('../../../../utils/model/model.js', () => ({
+  isCustomModel: () => false,
+  getCustomModelConfig: () => undefined,
+  getCustomModelId: (model: string) => model,
+}))
+
+mock.module('../../../../utils/effort.js', () => ({
+  modelSupportsEffort: () => false,
+  clampEffortToSupported: (_model: string, level: string) => level,
+  convertEffortValueToLevel: (level: string) => level,
+  resolveAppliedEffort: () => undefined,
 }))
 
 mock.module('../client.js', () => ({
@@ -323,8 +348,9 @@ mock.module('../../../../utils/toolSearch.js', () => ({
 }))
 
 mock.module('../../../../tools/ToolSearchTool/prompt.js', () => ({
-  isDeferredTool: () => false,
-  TOOL_SEARCH_TOOL_NAME: '__tool_search__',
+  isDeferredTool: (tool: { isMcp?: boolean }) => tool.isMcp === true,
+  formatDeferredToolLine: (tool: { name: string }) => tool.name,
+  TOOL_SEARCH_TOOL_NAME: 'ToolSearch',
 }))
 
 mock.module('../../../../cost-tracker.js', () => ({
@@ -605,57 +631,36 @@ describe('queryModelOpenAI — max_tokens forwarded to request', () => {
 })
 
 describe('queryModelOpenAI — deferred MCP tool visibility', () => {
-  test('prepends available deferred MCP tools to OpenAI messages', async () => {
+  const base = [{ name: 'Read' }, { name: 'ToolSearch' }]
+  const mcp = { name: 'mcp__wechat__send_message', isMcp: true }
+  function sentTools() {
+    expect(_lastCreateArgs).not.toBeNull()
+    return _lastCreateArgs!.tools.map((t: { function: { name: string } }) => t.function.name)
+  }
+
+  test('prepends available deferred MCP tools without exposing their schemas', async () => {
     _toolSearchEnabled = true
-    _nextEvents = [makeMessageStart(), makeMessageStop()]
+    await runQueryModel([makeMessageStart(), makeMessageStop()], {}, [...base, mcp])
+    expect(sentTools()).toEqual(['Read', 'ToolSearch'])
+    expect(_lastCreateArgs!.messages[0].content).toBe(
+      '<available-deferred-tools>\nmcp__wechat__send_message\n</available-deferred-tools>',
+    )
+  })
 
-    try {
-      const { queryModelOpenAI } = await import('../index.js')
-      const tools: any[] = [
-        {
-          name: 'ToolSearch',
-          isMcp: false,
-          input_schema: { type: 'object', properties: {} },
-          prompt: async () => 'Search deferred tools',
-        },
-        {
-          name: 'mcp__wechat__send_message',
-          isMcp: true,
-          input_schema: { type: 'object', properties: {} },
-          prompt: async () => 'Send a WeChat message',
-        },
-      ]
+  test('hides search with no deferred or pending tools', async () => {
+    _toolSearchEnabled = true
+    await runQueryModel([makeMessageStart(), makeMessageStop()], {}, base)
+    expect(sentTools()).toEqual(['Read'])
+  })
 
-      const options: any = {
-        model: 'test-model',
-        tools: [],
-        agents: [],
-        querySource: 'main_loop',
-        getToolPermissionContext: async () => ({
-          alwaysAllow: [],
-          alwaysDeny: [],
-          needsPermission: [],
-          mode: 'default',
-          isBypassingPermissions: false,
-        }),
-      }
+  test('keeps search for pending MCP servers', async () => {
+    _toolSearchEnabled = true
+    await runQueryModel([makeMessageStart(), makeMessageStop()], {}, base, true)
+    expect(sentTools()).toEqual(['Read', 'ToolSearch'])
+  })
 
-      for await (const _item of queryModelOpenAI(
-        [],
-        { type: 'text', text: '' } as any,
-        tools as any,
-        new AbortController().signal,
-        options,
-      )) {
-        // Exhaust generator so request body is built.
-      }
-
-      expect(_lastCreateArgs).not.toBeNull()
-      expect(JSON.stringify(_lastCreateArgs!.messages)).toContain(
-        '<available-deferred-tools>\\nmcp__wechat__send_message\\n</available-deferred-tools>',
-      )
-    } finally {
-      _toolSearchEnabled = false
-    }
+  test('keeps inline MCP schemas when search is disabled', async () => {
+    await runQueryModel([makeMessageStart(), makeMessageStop()], {}, [...base, mcp])
+    expect(sentTools()).toEqual(['Read', mcp.name])
   })
 })

@@ -3,6 +3,7 @@ import type { UUID } from 'crypto'
 import { randomUUID } from 'crypto'
 import uniqBy from 'lodash-es/uniqBy.js'
 import { logForDebugging } from 'src/utils/debug.js'
+import { withoutOrchestratorTools } from 'src/utils/orchestratorTools.js'
 import { getProjectRoot, getSessionId } from '../../bootstrap/state.js'
 import { getCommand, getSkillToolCommands, hasCommand } from '../../commands.js'
 import {
@@ -345,7 +346,7 @@ export async function* runAgent({
 
   const resolvedAgentModel = getAgentModel(
     agentDefinition.model,
-    toolUseContext.options.mainLoopModel,
+    toolUseContext,
     model,
     permissionMode,
   )
@@ -503,9 +504,11 @@ export async function* runAgent({
     }
   }
 
-  const resolvedTools = useExactTools
-    ? availableTools
-    : resolveAgentTools(agentDefinition, availableTools, isAsync).resolvedTools
+  const resolvedTools = withoutOrchestratorTools(
+    useExactTools
+      ? availableTools
+      : resolveAgentTools(agentDefinition, availableTools, isAsync).resolvedTools,
+  )
 
   const additionalWorkingDirectories = Array.from(
     appState.toolPermissionContext.additionalWorkingDirectories.keys(),

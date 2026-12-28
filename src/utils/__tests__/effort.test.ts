@@ -50,6 +50,13 @@ const {
   getInitialEffortSetting,
   toPersistableEffort,
   resolvePickerEffortPersistence,
+  modelSupportsEffort,
+  modelSupportsMediumEffort,
+  modelSupportsMaxEffort,
+  modelSupportsXhighEffort,
+  getSupportedEffortLevels,
+  clampEffortToSupported,
+  resolveAppliedEffort,
   EFFORT_LEVELS,
 } = await import("src/utils/effort.js");
 
@@ -329,5 +336,131 @@ describe("resolvePickerEffortPersistence", () => {
   test("returns undefined picked value when no explicit and matches default", () => {
     const result = resolvePickerEffortPersistence(undefined, "high" as any, undefined, false);
     expect(result).toBeUndefined();
+  });
+});
+
+// ─── kimi-k3.1-pro effort support ──────────────────────────────────────
+
+describe("kimi-k3.1-pro effort support", () => {
+  const savedModelType = process.env.CLAUDE_CODE_USE_OPENAI;
+
+  afterEach(() => {
+    if (savedModelType === undefined) {
+      delete process.env.CLAUDE_CODE_USE_OPENAI;
+    } else {
+      process.env.CLAUDE_CODE_USE_OPENAI = savedModelType;
+    }
+    delete process.env.CLAUDE_CODE_EFFORT_LEVEL;
+  });
+
+  test("modelSupportsEffort returns true even when provider is openai", () => {
+    process.env.CLAUDE_CODE_USE_OPENAI = "1";
+    expect(modelSupportsEffort("kimi-k3.1-pro")).toBe(true);
+    expect(modelSupportsEffort("custom:kimi-k3.1-pro")).toBe(true);
+  });
+
+  test("supports max effort and not xhigh effort", () => {
+    expect(modelSupportsMaxEffort("kimi-k3.1-pro")).toBe(true);
+    expect(modelSupportsXhighEffort("kimi-k3.1-pro")).toBe(false);
+  });
+
+  test("resolveAppliedEffort keeps low/high/max and downgrades medium/xhigh to high", () => {
+    expect(resolveAppliedEffort("kimi-k3.1-pro", "low")).toBe("low");
+    expect(resolveAppliedEffort("kimi-k3.1-pro", "medium")).toBe("high");
+    expect(resolveAppliedEffort("kimi-k3.1-pro", "high")).toBe("high");
+    expect(resolveAppliedEffort("kimi-k3.1-pro", "xhigh")).toBe("high");
+    expect(resolveAppliedEffort("kimi-k3.1-pro", "max")).toBe("max");
+  });
+});
+
+// ─── Dynamic per-model effort levels ────────────────────────────────────
+
+describe("getSupportedEffortLevels and clampEffortToSupported", () => {
+  test("returns exact supported levels for all 6 Orchestrator models", () => {
+    expect(getSupportedEffortLevels("claude-opus-5-5")).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(getSupportedEffortLevels("gpt-6.3-astra")).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(getSupportedEffortLevels("kimi-k3.1-pro")).toEqual([
+      "low",
+      "high",
+      "max",
+    ]);
+    expect(getSupportedEffortLevels("deepseek-flash")).toEqual([
+      "low",
+      "high",
+      "max",
+    ]);
+    expect(getSupportedEffortLevels("glm-5.3-flash")).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(getSupportedEffortLevels("glm-5.3")).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+  });
+
+  test("modelSupportsMediumEffort is false for deepseek-flash and kimi-k3.1-pro", () => {
+    expect(modelSupportsMediumEffort("deepseek-flash")).toBe(false);
+    expect(modelSupportsMediumEffort("kimi-k3.1-pro")).toBe(false);
+    expect(modelSupportsMediumEffort("glm-5.3")).toBe(true);
+    expect(resolveAppliedEffort("deepseek-flash", "medium")).toBe("high");
+    expect(resolveAppliedEffort("deepseek-flash", "xhigh")).toBe("high");
+    expect(resolveAppliedEffort("deepseek-flash", "max")).toBe("max");
+  });
+
+  test("clampEffortToSupported preserves supported levels and clamps unsupported ones to high", () => {
+    expect(clampEffortToSupported("claude-opus-5-5", "xhigh")).toBe("xhigh");
+    expect(clampEffortToSupported("glm-5.3-flash", "xhigh")).toBe("xhigh");
+    expect(clampEffortToSupported("kimi-k3.1-pro", "xhigh")).toBe("high");
+    expect(clampEffortToSupported("deepseek-flash", "medium")).toBe("high");
+    expect(clampEffortToSupported("deepseek-flash", "max")).toBe("max");
+  });
+
+  test("modelSupportsEffort returns false for orchestrator sentinel even with ALWAYS_ENABLE_EFFORT", () => {
+    const saved = process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT;
+    process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT = "1";
+    try {
+      expect(modelSupportsEffort("orchestrator")).toBe(false);
+      expect(modelSupportsEffort(" Orchestrator ")).toBe(false);
+      expect(getSupportedEffortLevels("orchestrator")).toEqual([]);
+    } finally {
+      if (saved === undefined) {
+        delete process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT;
+      } else {
+        process.env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT = saved;
+      }
+    }
+  });
+
+  test("modelSupportsThinking returns true for claude-opus-5-5 even when CLAUDE_CODE_USE_OPENAI=1", () => {
+    const saved = process.env.CLAUDE_CODE_USE_OPENAI;
+    process.env.CLAUDE_CODE_USE_OPENAI = "1";
+    try {
+      expect(originalThinking.modelSupportsThinking("claude-opus-5-5")).toBe(true);
+    } finally {
+      if (saved === undefined) {
+        delete process.env.CLAUDE_CODE_USE_OPENAI;
+      } else {
+        process.env.CLAUDE_CODE_USE_OPENAI = saved;
+      }
+    }
   });
 });

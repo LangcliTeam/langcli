@@ -275,9 +275,8 @@ import {
   getModelProvider,
 } from 'src/utils/model/modelOptions.js'
 import {
+  getSupportedEffortLevels,
   modelSupportsEffort,
-  modelSupportsMaxEffort,
-  EFFORT_LEVELS,
   resolveAppliedEffort,
 } from 'src/utils/effort.js'
 import { modelSupportsAdaptiveThinking } from 'src/utils/thinking.js'
@@ -1206,9 +1205,7 @@ function runHeadlessStreaming(
       description: option.description,
       ...(hasEffort && {
         supportsEffort: true,
-        supportedEffortLevels: modelSupportsMaxEffort(resolvedModel)
-          ? [...EFFORT_LEVELS]
-          : EFFORT_LEVELS.filter(l => l !== 'max'),
+        supportedEffortLevels: getSupportedEffortLevels(resolvedModel),
       }),
       ...(hasAdaptiveThinking && { supportsAdaptiveThinking: true }),
       ...(hasFastMode && { supportsFastMode: true }),
@@ -1247,9 +1244,7 @@ function runHeadlessStreaming(
         description: 'The model this runtime uses when none is selected',
         ...(hasEffort && {
           supportsEffort: true,
-          supportedEffortLevels: modelSupportsMaxEffort(resolvedModel)
-            ? [...EFFORT_LEVELS]
-            : EFFORT_LEVELS.filter(l => l !== 'max'),
+          supportedEffortLevels: getSupportedEffortLevels(resolvedModel),
         }),
       })
     }

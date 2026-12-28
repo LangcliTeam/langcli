@@ -1,9 +1,14 @@
+import { resolveOpenAIModel } from '@ant/model-provider'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../services/analytics/index.js'
+import { isEnvTruthy } from '../envUtils.js'
 import { getInitialSettings } from '../settings/settings.js'
 import type { ModelProviders } from '../settings/types.js'
-import { isCustomModel } from './model.js'
-import { isEnvTruthy } from '../envUtils.js'
-import { CANONICAL_ID_TO_PROTOCOL } from './configs.js'
+import { getBuiltInModelProtocol } from './configs.js'
+import {
+  getCustomModelId,
+  isCustomModel,
+  normalizeModelStringForAPI,
+} from './model.js'
 
 export type APIProvider =
   | 'firstParty'
@@ -20,7 +25,7 @@ function getCustomModelProvider(model?: string): { provider: APIProvider; useAnt
   const modelProviders = settings.modelProviders as ModelProviders | undefined
   if (!modelProviders) return undefined
 
-  const customId = model.slice(7)
+  const customId = getCustomModelId(model)
   for (const [providerKey, models] of Object.entries(modelProviders)) {
     if (models.some(m => m.id === customId)) {
       // For anthropic custom models, we still use Anthropic SDK (firstParty code path)
@@ -41,8 +46,8 @@ export function getAPIProvider(model?: string): APIProvider {
   // For built-in models defined in configs.ts, route according to CANONICAL_ID_TO_PROTOCOL.
   // Anthropic-protocol models use the firstParty code path; OpenAI-protocol models delegate
   // to the OpenAI adapter in claude.ts.
-  if (model && model in CANONICAL_ID_TO_PROTOCOL) {
-    const protocol = CANONICAL_ID_TO_PROTOCOL[model as keyof typeof CANONICAL_ID_TO_PROTOCOL]
+  if (model) {
+    const protocol = getBuiltInModelProtocol(model)
     if (protocol === 'openai') return 'openai'
     if (protocol === 'anthropic') return 'firstParty'
   }
@@ -61,6 +66,13 @@ export function getAPIProvider(model?: string): APIProvider {
   if (isEnvTruthy(process.env.CLAUDE_CODE_USE_GROK)) return 'grok'
 
   return 'firstParty'
+}
+
+/** Use the same ID as the outbound request, including OpenAI model overrides. */
+export function getRequestModelId(model: string): string {
+  return getAPIProvider(model) === 'openai'
+    ? resolveOpenAIModel(model)
+    : normalizeModelStringForAPI(model)
 }
 
 export function getAPIProviderForStatsig(model?: string): AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS {

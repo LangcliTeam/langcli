@@ -81,7 +81,7 @@ import { logForDebugging } from '../utils/debug.js'
 import { QueryGuard } from '../utils/QueryGuard.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
 import { formatTokens, truncateToWidth } from '../utils/format.js'
-import { tokenCountWithEstimation } from '../utils/tokens.js'
+import { useSyncContextTokens } from '../hooks/useSyncContextTokens.js'
 import { consumeEarlyInput } from '../utils/earlyInput.js'
 
 import { setMemberActive } from '../utils/swarm/teamHelpers.js'
@@ -1651,6 +1651,7 @@ export function REPL({
   const [messages, rawSetMessages] = useState<MessageType[]>(
     initialMessages ?? [],
   )
+  useSyncContextTokens(messages, isLoading)
   const messagesRef = useRef(messages)
   // Stores the willowMode variant that was shown (or false if no hint shown).
   // Captured at hint_shown time so hint_converted telemetry reports the same
@@ -3755,8 +3756,15 @@ export function REPL({
       resetTurnToolDuration()
       resetTurnClassifierDuration()
 
+      // "Clear context and implement" starts a new query instead of returning
+      // an ExitPlanMode tool result. Only the new UI message carries approval.
+      const approvedPlan =
+        newMessages.length === 1 && newMessages[0]?.type === 'user'
+          ? newMessages[0].planContent
+          : undefined
       for await (const event of query({
         messages: messagesIncludingNewMessages,
+        approvedPlan: typeof approvedPlan === 'string' ? approvedPlan : undefined,
         systemPrompt,
         userContext,
         systemContext,
@@ -3830,10 +3838,6 @@ export function REPL({
 
       // Signal that a query turn has completed successfully
       await onTurnComplete?.(messagesRef.current)
-      // Update current context token count for model-switch validation
-      store.setState({
-        currentContextTokens: tokenCountWithEstimation(messagesRef.current),
-      })
     },
     [
       initialMcpClients,
@@ -4101,13 +4105,15 @@ export function REPL({
     async function processInitialMessage(
       initialMsg: NonNullable<typeof pending>,
     ) {
+      const planContent =
+        typeof initialMsg.message.planContent === 'string'
+          ? initialMsg.message.planContent
+          : undefined
       // Clear context if requested (plan mode exit)
       if (initialMsg.clearContext) {
         // Preserve the plan slug before clearing context, so the new session
         // can access the same plan file after regenerateSessionId()
-        const oldPlanSlug = initialMsg.message.planContent
-          ? getPlanSlug()
-          : undefined
+        const oldPlanSlug = planContent ? getPlanSlug() : undefined
 
         const { clearConversation } = await import(
           '../commands/clear/conversation.js'
@@ -4134,7 +4140,7 @@ export function REPL({
 
       // Atomically: clear initial message, set permission mode and rules, and store plan for verification
       const shouldStorePlanForVerification =
-        initialMsg.message.planContent &&
+        planContent &&
         process.env.USER_TYPE === 'ant' &&
         isEnvTruthy(undefined)
 
@@ -4165,7 +4171,7 @@ export function REPL({
           toolPermissionContext: updatedToolPermissionContext,
           ...(shouldStorePlanForVerification && {
             pendingPlanVerification: {
-              plan: initialMsg.message.planContent!,
+              plan: planContent,
               verificationStarted: false,
               verificationCompleted: false,
             },
@@ -4199,7 +4205,7 @@ export function REPL({
       // Route all string content through onSubmit to ensure hooks fire
       // For complex content (images, etc.), fall back to direct onQuery
       // Plan messages bypass onSubmit to preserve planContent metadata for rendering
-      if (typeof content === 'string' && !initialMsg.message.planContent) {
+      if (typeof content === 'string' && !planContent) {
         // Route through onSubmit for proper processing including UserPromptSubmit hooks
         void onSubmit(content, {
           setCursorOffset: () => {},

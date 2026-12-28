@@ -44,7 +44,10 @@ import { getNativeCSIuTerminalDisplayName } from '../../commands/terminalSetup/t
 import { type Command, hasCommand } from '../../commands.js'
 import { useIsModalOverlayActive } from '../../context/overlayContext.js'
 import { useSetPromptOverlayDialog } from '../../context/promptOverlayContext.js'
-import { checkContextSwitchNeedsWarning } from '../../utils/context.js'
+import {
+  type OrchestratorEdits,
+  saveModelSelection,
+} from '../../utils/model/modelSelection.js'
 import {
   formatImageRef,
   formatPastedTextRef,
@@ -153,6 +156,7 @@ import { logError } from '../../utils/log.js'
 import {
   isOpus1mMergeEnabled,
   modelDisplayString,
+  renderModelName,
 } from '../../utils/model/model.js'
 import { setAutoModeActive } from '../../utils/permissions/autoModeState.js'
 import {
@@ -2407,7 +2411,8 @@ function PromptInput({
       showTeamsDialog ||
       showQuickOpen ||
       showGlobalSearch ||
-      showHistoryPicker
+      showHistoryPicker ||
+      showModelPicker
     ) {
       return
     }
@@ -2609,25 +2614,23 @@ function PromptInput({
   // state (like notifications) changes. This prevents the inline model picker
   // from visually "jumping" when notifications arrive.
   const handleModelSelect = useCallback(
-    (model: string | null, _effort: EffortLevel | undefined) => {
-      // Check context window before switching to limited-context models
-      if (model) {
-        const { needsWarning, message } = checkContextSwitchNeedsWarning(
-          model,
-          store.getState().currentContextTokens,
-        )
-        if (needsWarning) {
-          setShowModelPicker(false)
-          addNotification({
-            key: 'model-switch-blocked',
-            jsx: <Text>{message}</Text>,
-            priority: 'immediate',
-            timeoutMs: 5000,
-          })
-          return
-        }
+    (
+      model: string | null,
+      effort: EffortLevel | undefined,
+      edits?: OrchestratorEdits,
+    ) => {
+      const selection = saveModelSelection(model, store.getState(), edits, effort)
+      if ('error' in selection) {
+        setShowModelPicker(false)
+        addNotification({
+          key: 'model-switch-blocked',
+          jsx: <Text>{selection.error}</Text>,
+          priority: 'immediate',
+          timeoutMs: 5000,
+        })
+        return
       }
-
+      const { orchestratorConfig } = selection
       let wasFastModeDisabled = false
       setAppState(prev => {
         wasFastModeDisabled =
@@ -2636,15 +2639,21 @@ function PromptInput({
           !!prev.fastMode
         return {
           ...prev,
-          mainLoopModel: model,
-          mainLoopModelForSession: null,
+          ...selection,
           // Turn off fast mode if switching to a model that doesn't support it
           ...(wasFastModeDisabled && { fastMode: false }),
         }
       })
       setShowModelPicker(false)
       const effectiveFastMode = (isFastMode ?? false) && !wasFastModeDisabled
-      let message = `Model set to ${modelDisplayString(model)}`
+      let message = `Model set to ${
+        model && model.toLowerCase() === 'orchestrator'
+          ? renderModelName(model)
+          : modelDisplayString(model)
+      }`
+      if (orchestratorConfig && model && model.toLowerCase() === 'orchestrator') {
+        message += ` (Planner: ${renderModelName(orchestratorConfig.planner.model)} · ${orchestratorConfig.planner.effort}, Executor: ${renderModelName(orchestratorConfig.executor.model)} · ${orchestratorConfig.executor.effort})`
+      }
       if (
         isBilledAsExtraUsage(model, effectiveFastMode, isOpus1mMergeEnabled())
       ) {

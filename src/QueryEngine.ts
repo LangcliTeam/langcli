@@ -66,6 +66,7 @@ import {
   getMainLoopModel,
   parseUserSpecifiedModel,
 } from './utils/model/model.js'
+import { replaceModelIdentitySection } from './utils/model/modelIdentity.js'
 import { loadAllPluginsCacheOnly } from './utils/plugins/pluginLoader.js'
 import {
   type ProcessUserInputContext,
@@ -347,12 +348,6 @@ export class QueryEngine {
         ? await loadMemoryPrompt()
         : null
 
-    const systemPrompt = asSystemPrompt([
-      ...(customPrompt !== undefined ? [customPrompt] : defaultSystemPrompt),
-      ...(memoryMechanicsPrompt ? [memoryMechanicsPrompt] : []),
-      ...(appendSystemPrompt ? [appendSystemPrompt] : []),
-    ])
-
     // Register function hook for structured output enforcement
     const hasStructuredOutputTool = tools.some(t =>
       toolMatchesName(t, SYNTHETIC_OUTPUT_TOOL_NAME),
@@ -515,6 +510,17 @@ export class QueryEngine {
     }))
 
     const mainLoopModel = modelFromUserInput ?? initialMainLoopModel
+    const systemPrompt = asSystemPrompt([
+      ...(customPrompt !== undefined
+        ? [customPrompt]
+        : replaceModelIdentitySection(
+            defaultSystemPrompt,
+            initialMainLoopModel,
+            mainLoopModel,
+          )),
+      ...(memoryMechanicsPrompt ? [memoryMechanicsPrompt] : []),
+      ...(appendSystemPrompt ? [appendSystemPrompt] : []),
+    ])
 
     // Recreate after processing the prompt to pick up updated messages and
     // model (from slash commands).

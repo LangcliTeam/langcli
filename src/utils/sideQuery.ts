@@ -17,6 +17,8 @@ import { getAnthropicClient } from '../services/api/client.js'
 import { getModelBetas, modelSupportsStructuredOutputs } from './betas.js'
 import { computeFingerprint } from './fingerprint.js'
 import { normalizeModelStringForAPI } from './model/model.js'
+import { resolveAllowedOrchestratorModel } from './model/modelAllowlist.js'
+import { getSettings_DEPRECATED } from './settings/settings.js'
 
 type MessageParam = Anthropic.MessageParam
 type TextBlockParam = Anthropic.TextBlockParam
@@ -106,7 +108,7 @@ function extractFirstUserMessageText(messages: MessageParam[]): string {
  */
 export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
   const {
-    model,
+    model: rawModel,
     system,
     messages,
     tools,
@@ -120,6 +122,10 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
     thinking,
     stop_sequences,
   } = opts
+  const model = resolveAllowedOrchestratorModel(
+    rawModel,
+    getSettings_DEPRECATED()?.orchestrator,
+  )
 
   const client = await getAnthropicClient({
     maxRetries,

@@ -15,6 +15,7 @@ import {
 } from '../../utils/logoV2Utils.js'
 import { truncate } from '../../utils/format.js'
 import { getDisplayPath } from '../../utils/file.js'
+import { isOrchestratorModel } from '../../utils/orchestrator.js'
 import { Clawd } from './Clawd.js'
 import { FeedColumn } from './FeedColumn.js'
 import {
@@ -170,7 +171,9 @@ export function LogoV2(): React.ReactNode {
   // Prefer AppState.agent (set from --agent CLI flag) over settings
   const agentName = agent ?? agentNameFromSettings
   // -20 to account for the max length of subscription name " · Claude Enterprise".
-  const effortSuffix = getEffortSuffix(model, effortValue)
+  const effortSuffix = isOrchestratorModel(model)
+    ? ''
+    : getEffortSuffix(model, effortValue)
   const modelDisplayName = truncate(
     fullModelDisplayName + effortSuffix,
     LEFT_PANEL_MAX_WIDTH - 20,

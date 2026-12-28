@@ -13,6 +13,7 @@ import { Tabs, Tab } from '../design-system/Tabs.js'
 import { Status, buildDiagnostics } from './Status.js'
 import { Config } from './Config.js'
 import { Usage } from './Usage.js'
+import type { ModelSelectionDraft } from '../../utils/model/modelSelection.js'
 import type {
   LocalJSXCommandContext,
   CommandResultDisplay,
@@ -34,9 +35,8 @@ export function Settings({
 }: Props): React.ReactNode {
   const [selectedTab, setSelectedTab] = useState<string>(defaultTab)
   const [tabsHidden, setTabsHidden] = useState(false)
-  // True while Config's own Esc handler is active (search mode with content
-  // focused). Settings must cede Esc so search can clear/exit first.
-  const [configOwnsEsc, setConfigOwnsEsc] = useState(false)
+  // Switching tabs unmounts Config. A draft belongs to the whole dialog.
+  const [pendingModel, setPendingModel] = useState<ModelSelectionDraft>()
   const [gatesOwnsEsc, setGatesOwnsEsc] = useState(false)
   // Fixed content height so switching tabs doesn't shift the pane height.
   // Outside modals cap at min(80% viewport, 30). Inside a Modal the modal's
@@ -72,14 +72,12 @@ export function Settings({
     onClose('Status dialog dismissed', { display: 'system' })
   }
 
-  // Disable when submenu is open so the submenu's Dialog can handle ESC,
-  // and when Config's search mode is active so its useInput handler
-  // (clear query → exit search) processes Escape first.
+  // Config handles its own search, submenu and revert-on-Escape semantics.
   useKeybinding('confirm:no', handleEscape, {
     context: 'Settings',
     isActive:
       !tabsHidden &&
-      !(selectedTab === 'Config' && configOwnsEsc) &&
+      selectedTab !== 'Config' &&
       !(selectedTab === 'Gates' && gatesOwnsEsc),
   })
 
@@ -93,7 +91,8 @@ export function Settings({
           context={context}
           onClose={onClose}
           setTabsHidden={setTabsHidden}
-          onIsSearchModeChange={setConfigOwnsEsc}
+          pendingModel={pendingModel}
+          setPendingModel={setPendingModel}
           contentHeight={contentHeight}
         />
       </Suspense>

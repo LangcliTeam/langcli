@@ -1,9 +1,11 @@
 import { getMainLoopModelOverride } from '../../bootstrap/state.js'
 import type { ModelProviders } from '../settings/types.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
+import { isOrchestratorModel } from '../orchestrator.js'
 import { isModelAllowed } from './modelAllowlist.js'
 import { capitalize } from '../stringUtils.js'
 import {
+  stripModelContextSuffix,
   LANGROUTER_AUTO_CONFIG,
   DEEPSEEK_V4_FLASH_CONFIG,
   DEEPSEEK_V4_PRO_CONFIG,
@@ -61,7 +63,13 @@ export function getUserSpecifiedModelSetting(): ModelSetting | undefined {
     specifiedModel = process.env.ANTHROPIC_MODEL || settings.model || undefined
   }
 
-  if (specifiedModel && !isModelAllowed(specifiedModel)) {
+  // Keep the mode selected when a role becomes unavailable. The query checks
+  // the live pair and reports the error instead of silently sending to auto.
+  if (
+    specifiedModel &&
+    !isOrchestratorModel(specifiedModel) &&
+    !isModelAllowed(specifiedModel)
+  ) {
     return undefined
   }
 
@@ -199,12 +207,15 @@ export function renderModelSetting(setting: ModelName | ModelAlias): string {
 }
 
 export function getPublicModelDisplayName(model: ModelName): string | null {
+  if (model.toLowerCase() === 'orchestrator') {
+    return 'Orchestrator'
+  }
   if (model === 'langrouter/auto') {
     return 'LangRouter Auto'
   }
 
   if (model === 'deepseek-flash') {
-    return 'DeepSeek flash'
+    return 'DeepSeek V4.1 flash'
   }
   if (model === 'deepseek-v4-pro') {
     return 'DeepSeek V4 pro'
@@ -270,6 +281,9 @@ export function parseUserSpecifiedModel(
 ): ModelName {
   const modelInputTrimmed = modelInput.trim()
 
+  if (modelInputTrimmed.toLowerCase() === 'orchestrator') {
+    return 'orchestrator'
+  }
   if (modelInputTrimmed === 'langrouter/auto') {
     return LANGROUTER_AUTO_CONFIG
   }
@@ -335,6 +349,12 @@ export function parseUserSpecifiedModel(
         return getDefaultOpusModel() + (has1mTag ? '[1m]' : '')
       case 'best':
         return getBestModel()
+      case 'deepseek':
+        return DEEPSEEK_V4_FLASH_CONFIG + (has1mTag ? '[1m]' : '')
+      case 'moonshot':
+        return MOONSHOT_KIMI_K3_1_CONFIG + (has1mTag ? '[1m]' : '')
+      case 'minimax':
+        return MINIMAX_M3_CONFIG + (has1mTag ? '[1m]' : '')
       default:
     }
   }
@@ -438,5 +458,5 @@ export function isCustomModel(model: string): boolean {
 
 export function getCustomModelId(model: ModelName): string | undefined {
   if (!isCustomModel(model)) return undefined
-  return model.slice(7)
+  return stripModelContextSuffix(model.slice(7))
 }

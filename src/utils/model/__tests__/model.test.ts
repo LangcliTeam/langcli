@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { firstPartyNameToCanonical } from "../model";
+import { firstPartyNameToCanonical, parseUserSpecifiedModel } from "../model";
 
 describe("firstPartyNameToCanonical", () => {
   test("maps opus-4-6 full name to canonical", () => {
@@ -88,5 +88,19 @@ describe("firstPartyNameToCanonical", () => {
     expect(firstPartyNameToCanonical("claude-sonnet-4-20240101")).toBe(
       "claude-sonnet-4"
     );
+  });
+});
+
+describe("parseUserSpecifiedModel family aliases", () => {
+  test("resolves deepseek, moonshot, and minimax aliases", () => {
+    expect(parseUserSpecifiedModel("deepseek")).toBe("deepseek-flash");
+    expect(parseUserSpecifiedModel("moonshot")).toBe("kimi-k3.1-pro");
+    expect(parseUserSpecifiedModel("minimax")).toBe("minimax-m3");
+  });
+
+  test("handles case-insensitivity and [1m] tag", () => {
+    expect(parseUserSpecifiedModel("DeepSeek")).toBe("deepseek-flash");
+    expect(parseUserSpecifiedModel("moonshot[1m]")).toBe("kimi-k3.1-pro[1m]");
+    expect(parseUserSpecifiedModel("MINIMAX[1m]")).toBe("minimax-m3[1m]");
   });
 });

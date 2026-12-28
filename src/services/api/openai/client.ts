@@ -5,7 +5,7 @@ import { getInitialSettings } from 'src/utils/settings/settings.js'
 import type { ModelProviders } from 'src/utils/settings/types.js'
 import { getProxyFetchOptions } from 'src/utils/proxy.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
-import { isBuiltInOpenAIModel } from 'src/utils/model/configs.js'
+import { isBuiltInOpenAIModel, stripModelContextSuffix } from 'src/utils/model/configs.js'
 import { getSessionId } from '../../../bootstrap/state.js'
 import {
   getJoyshipGatewayBaseUrlForActiveSession,
@@ -24,7 +24,7 @@ const OPENCODE_SESSION_MODELS = new Set([
 	"glm-5.2",
 	"glm-5.3",
 	"glm-5.3-flash",
-	"MiniMax-M3",
+	"minimax-m3",
 	"mimo-v2.6-pro",
 	"mimo-v2.6-flash",
 	"kimi-k2.5",
@@ -229,7 +229,7 @@ export function getOpenAIClient(options?: {
   // `x-opencode-session` for User-Agent matching `langcli/*`.
   const opencodeSessionHeader: Record<string, string> = {}
   const isCustomModelRequest = (options?.model ?? '').startsWith('custom:')
-  const normalizedModel = (options?.model ?? '')
+  const normalizedModel = stripModelContextSuffix(options?.model ?? '')
     .replace(/^custom:/, '')
     .toLowerCase()
   const useJoyshipForModel =

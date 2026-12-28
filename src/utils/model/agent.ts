@@ -1,5 +1,8 @@
+import type { ToolUseContext } from '../../Tool.js'
 import type { PermissionMode } from '../permissions/PermissionMode.js'
 import { capitalize } from '../stringUtils.js'
+import { isOrchestratorModel } from '../orchestrator.js'
+import { getSettings_DEPRECATED } from '../settings/settings.js'
 import { MODEL_ALIASES, type ModelAlias } from './aliases.js'
 import { applyBedrockRegionPrefix, getBedrockRegionPrefix } from './bedrock.js'
 import {
@@ -7,6 +10,7 @@ import {
   getRuntimeMainLoopModel,
   parseUserSpecifiedModel,
 } from './model.js'
+import { resolveAllowedOrchestratorModel } from './modelAllowlist.js'
 import { getAPIProvider } from './providers.js'
 
 export const AGENT_MODEL_OPTIONS = [...MODEL_ALIASES, 'inherit'] as const
@@ -35,6 +39,41 @@ export function getDefaultSubagentModel(): string {
  * IAM permissions are scoped to specific cross-region inference profiles.
  */
 export function getAgentModel(
+  agentModel: string | undefined,
+  parent: string | Pick<ToolUseContext, 'options' | 'getAppState'>,
+  toolSpecifiedModel?: ModelAlias,
+  permissionMode?: PermissionMode,
+): string {
+  const context = typeof parent === 'string' ? undefined : parent
+  const state = context?.getAppState()
+  const parentModel =
+    typeof parent === 'string' ? parent : parent.options.mainLoopModel
+  const phase =
+    context?.options.orchestratorPhase ??
+    state?.orchestratorPhase ??
+    (context && isOrchestratorModel(parentModel) ? 'executing' : 'planning')
+
+  // Resolve before building the agent prompt. Explicit overrides (including
+  // forked Skills and the environment) need the same check as inheritance.
+  function resolveRole(model: string): string {
+    if (!isOrchestratorModel(model)) return model
+    return resolveAllowedOrchestratorModel(
+      model,
+      state?.orchestratorConfig ?? getSettings_DEPRECATED()?.orchestrator,
+      phase,
+    )
+  }
+  return resolveRole(
+    selectAgentModel(
+      agentModel,
+      resolveRole(parentModel),
+      toolSpecifiedModel,
+      permissionMode,
+    ),
+  )
+}
+
+function selectAgentModel(
   agentModel: string | undefined,
   parentModel: string,
   toolSpecifiedModel?: ModelAlias,

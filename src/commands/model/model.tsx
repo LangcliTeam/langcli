@@ -7,7 +7,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../../services/analytics/index.js'
-import { useAppState, useSetAppState } from '../../state/AppState.js'
+import { useAppState, useAppStateStore, useSetAppState } from '../../state/AppState.js'
 import type { LocalJSXCommandCall } from '../../types/command.js'
 import type { EffortLevel } from '../../utils/effort.js'
 import { isBilledAsExtraUsage } from '../../utils/extraUsage.js'
@@ -26,10 +26,18 @@ import {
   getDefaultMainLoopModelSetting,
   isOpus1mMergeEnabled,
   renderDefaultModelSetting,
+  renderModelName,
 } from '../../utils/model/model.js'
+import {
+  isOrchestratorModel,
+  normalizeOrchestratorConfig,
+} from '../../utils/orchestrator.js'
 import { isModelAllowed } from '../../utils/model/modelAllowlist.js'
 import { validateModel } from '../../utils/model/validateModel.js'
-import { checkContextSwitchNeedsWarning } from '../../utils/context.js'
+import {
+  type OrchestratorEdits,
+  saveModelSelection,
+} from '../../utils/model/modelSelection.js'
 
 function ModelPickerWrapper({
   onDone,
@@ -42,7 +50,7 @@ function ModelPickerWrapper({
   const mainLoopModel = useAppState(s => s.mainLoopModel)
   const mainLoopModelForSession = useAppState(s => s.mainLoopModelForSession)
   const isFastMode = useAppState(s => s.fastMode)
-  const currentContextTokens = useAppState(s => s.currentContextTokens)
+  const store = useAppStateStore()
   const setAppState = useSetAppState()
 
   function handleCancel(): void {
@@ -59,18 +67,14 @@ function ModelPickerWrapper({
   function handleSelect(
     model: string | null,
     effort: EffortLevel | undefined,
+    edits?: OrchestratorEdits,
   ): void {
-    // Check context window before switching to limited-context models
-    if (model) {
-      const { needsWarning, message } = checkContextSwitchNeedsWarning(
-        model,
-        currentContextTokens,
-      )
-      if (needsWarning) {
-        onDone(message, { display: 'system' })
-        return
-      }
+    const selection = saveModelSelection(model, store.getState(), edits, effort)
+    if ('error' in selection) {
+      onDone(selection.error, { display: 'system' })
+      return
     }
+    const { orchestratorConfig } = selection
 
     logEvent('tengu_model_command_menu', {
       action:
@@ -80,14 +84,12 @@ function ModelPickerWrapper({
       to_model:
         model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
-    setAppState(prev => ({
-      ...prev,
-      mainLoopModel: model,
-      mainLoopModelForSession: null,
-    }))
+    setAppState(prev => ({ ...prev, ...selection }))
 
     let message = `Set model to ${chalk.bold(renderModelLabel(model))}`
-    if (effort !== undefined) {
+    if (orchestratorConfig && isOrchestratorModel(model)) {
+      message += ` (Planner: ${renderModelName(orchestratorConfig.planner.model)} · ${orchestratorConfig.planner.effort}, Executor: ${renderModelName(orchestratorConfig.executor.model)} · ${orchestratorConfig.executor.effort})`
+    } else if (effort !== undefined) {
       message += ` with ${chalk.bold(effort)} effort`
     }
 
@@ -158,12 +160,22 @@ function SetModelAndClose({
   ) => void
 }): React.ReactNode {
   const isFastMode = useAppState(s => s.fastMode)
-  const currentContextTokens = useAppState(s => s.currentContextTokens)
+  const store = useAppStateStore()
   const setAppState = useSetAppState()
-  const model = args === 'default' ? null : args
+  const model =
+    args === 'default'
+      ? null
+      : isOrchestratorModel(args)
+        ? 'orchestrator'
+        : args
 
   React.useEffect(() => {
     async function handleModelChange(): Promise<void> {
+      if (isOrchestratorModel(model)) {
+        // Validate the freshly merged pair in saveModelSelection.
+        setModel(model)
+        return
+      }
       if (model && !isModelAllowed(model)) {
         onDone(
           `Model '${model}' is not available. Your organization restricts model selection.`,
@@ -187,18 +199,6 @@ function SetModelAndClose({
           { display: 'system' },
         )
         return
-      }
-
-      // Check context window before switching to limited-context models
-      if (model) {
-        const { needsWarning, message } = checkContextSwitchNeedsWarning(
-          model,
-          currentContextTokens,
-        )
-        if (needsWarning) {
-          onDone(message, { display: 'system' })
-          return
-        }
       }
 
       // Skip validation for default model
@@ -234,12 +234,17 @@ function SetModelAndClose({
     }
 
     function setModel(modelValue: string | null): void {
-      setAppState(prev => ({
-        ...prev,
-        mainLoopModel: modelValue,
-        mainLoopModelForSession: null,
-      }))
+      const selection = saveModelSelection(modelValue, store.getState())
+      if ('error' in selection) {
+        onDone(selection.error, { display: 'system' })
+        return
+      }
+      setAppState(prev => ({ ...prev, ...selection }))
       let message = `Set model to ${chalk.bold(renderModelLabel(modelValue))}`
+      if (selection.orchestratorConfig) {
+        const cfg = selection.orchestratorConfig
+        message += ` (Planner: ${renderModelName(cfg.planner.model)} · ${cfg.planner.effort}, Executor: ${renderModelName(cfg.executor.model)} · ${cfg.executor.effort})`
+      }
 
       let wasFastModeToggledOn = undefined
       if (isFastModeEnabled()) {
@@ -276,7 +281,7 @@ function SetModelAndClose({
     }
 
     void handleModelChange()
-  }, [model, onDone, setAppState])
+  }, [model, onDone, setAppState, store])
 
   return null
 }
@@ -315,11 +320,17 @@ function ShowModelAndClose({
   const mainLoopModel = useAppState(s => s.mainLoopModel)
   const mainLoopModelForSession = useAppState(s => s.mainLoopModelForSession)
   const effortValue = useAppState(s => s.effortValue)
+  const orchestratorConfig = useAppState(s => s.orchestratorConfig)
   const displayModel = renderModelLabel(mainLoopModel)
   const effortInfo =
     effortValue !== undefined ? ` (effort: ${effortValue})` : ''
 
-  if (mainLoopModelForSession) {
+  if (isOrchestratorModel(mainLoopModelForSession ?? mainLoopModel)) {
+    const cfg = normalizeOrchestratorConfig(orchestratorConfig)
+    onDone(
+      `Current model: ${chalk.bold('Orchestrator')}\nPlanner: ${renderModelName(cfg.planner.model)} (${cfg.planner.effort})\nExecutor: ${renderModelName(cfg.executor.model)} (${cfg.executor.effort})`,
+    )
+  } else if (mainLoopModelForSession) {
     onDone(
       `Current model: ${chalk.bold(renderModelLabel(mainLoopModelForSession))} (session override from plan mode)\nBase model: ${displayModel}${effortInfo}`,
     )

@@ -1,4 +1,5 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
+import { isOrchestratorModel } from '../orchestrator.js'
 import { MODEL_ALIASES } from './aliases.js'
 import { isModelAllowed } from './modelAllowlist.js'
 import { getAPIProvider } from './providers.js'
@@ -35,9 +36,12 @@ export async function validateModel(
     }
   }
 
-  // Check if it's a known alias (these are always valid)
+  // Check if it's a known alias or Orchestrator sentinel (these are always valid)
   const lowerModel = normalizedModel.toLowerCase()
-  if ((MODEL_ALIASES as readonly string[]).includes(lowerModel)) {
+  if (
+    isOrchestratorModel(lowerModel) ||
+    (MODEL_ALIASES as readonly string[]).includes(lowerModel)
+  ) {
     return { valid: true }
   }
 

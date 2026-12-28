@@ -637,7 +637,7 @@ export const AgentTool = buildTool({
     // Resolve agent params for logging (these are already resolved in runAgent)
     const resolvedAgentModel = getAgentModel(
       selectedAgent.model,
-      toolUseContext.options.mainLoopModel,
+      toolUseContext,
       isForkPath ? undefined : model,
       permissionMode,
     )
@@ -901,7 +901,9 @@ export const AgentTool = buildTool({
         : enhancedSystemPrompt && !worktreeInfo && !cwd
           ? { systemPrompt: asSystemPrompt(enhancedSystemPrompt) }
           : undefined,
-      availableTools: isForkPath ? toolUseContext.options.tools : workerTools,
+      availableTools: isForkPath
+        ? toolUseContext.options.tools
+        : workerTools,
       // Pass parent conversation when the fork-subagent path needs full
       // context. useExactTools inherits thinkingConfig (runAgent.ts:624).
       forkContextMessages: isForkPath ? toolUseContext.messages : undefined,

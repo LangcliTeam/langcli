@@ -31,6 +31,12 @@ import type { FileHistoryState } from '../utils/fileHistory.js'
 import type { REPLHookContext } from '../utils/hooks/postSamplingHooks.js'
 import type { SessionHooksState } from '../utils/hooks/sessionHooks.js'
 import type { ModelSetting } from '../utils/model/model.js'
+import {
+  DEFAULT_ORCHESTRATOR_CONFIG,
+  normalizeOrchestratorConfig,
+  type OrchestratorConfig,
+  type OrchestratorPhase,
+} from '../utils/orchestrator.js'
 import type { DenialTrackingState } from '../utils/permissions/denialTracking.js'
 import type { PermissionMode } from '../utils/permissions/PermissionMode.js'
 import { getInitialSettings } from '../utils/settings/settings.js'
@@ -91,6 +97,8 @@ export type AppState = DeepImmutable<{
   verbose: boolean
   mainLoopModel: ModelSetting
   mainLoopModelForSession: ModelSetting
+  orchestratorConfig: OrchestratorConfig
+  orchestratorPhase?: OrchestratorPhase
   statusLineText: string | undefined
   expandedView: 'none' | 'tasks' | 'teammates'
   isBriefOnly: boolean
@@ -476,6 +484,14 @@ export function getDefaultAppState(): AppState {
     verbose: false,
     mainLoopModel: null, // alias, full name (as with --model or env var), or null (default)
     mainLoopModelForSession: null,
+    orchestratorConfig: (() => {
+      try {
+        return normalizeOrchestratorConfig(getInitialSettings().orchestrator)
+      } catch {
+        return DEFAULT_ORCHESTRATOR_CONFIG
+      }
+    })(),
+    orchestratorPhase: undefined,
     statusLineText: undefined,
     expandedView: 'none',
     isBriefOnly: false,

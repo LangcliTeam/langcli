@@ -14,6 +14,7 @@ import {
   truncatePath,
 } from '../../utils/logoV2Utils.js'
 import { renderModelSetting } from '../../utils/model/model.js'
+import { isOrchestratorModel } from '../../utils/orchestrator.js'
 import { OffscreenFreeze } from '../OffscreenFreeze.js'
 import { AnimatedClawd } from './AnimatedClawd.js'
 import { Clawd } from './Clawd.js'
@@ -64,7 +65,9 @@ export function CondensedLogo(): ReactNode {
     Math.max(textWidth - versionPrefix.length, 6),
   )
 
-  const effortSuffix = getEffortSuffix(model, effortValue)
+  const effortSuffix = isOrchestratorModel(model)
+    ? ''
+    : getEffortSuffix(model, effortValue)
   const { shouldSplit, truncatedModel, truncatedBilling } =
     formatModelAndBilling(
       modelDisplayName + effortSuffix,

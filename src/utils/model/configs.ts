@@ -76,10 +76,19 @@ export const CANONICAL_ID_TO_PROTOCOL: Record<CanonicalModelId, string> =
     ),
   ) as Record<CanonicalModelId, string>
 
-/**
- * Check if a model is a built-in model that uses the OpenAI-compatible protocol.
- */
+// Window tags describe client context limits, not the upstream model ID.
+// Keep the custom: namespace to avoid treating a user provider as a built-in.
+export function stripModelContextSuffix(model: string): string {
+  return model.replace(/\[[12]m\]$/i, '')
+}
+
+export function getBuiltInModelProtocol(model: string): string | undefined {
+  const id = stripModelContextSuffix(model)
+  return Object.hasOwn(CANONICAL_ID_TO_PROTOCOL, id)
+    ? CANONICAL_ID_TO_PROTOCOL[id as CanonicalModelId]
+    : undefined
+}
+
 export function isBuiltInOpenAIModel(model: string): boolean {
-  return model in CANONICAL_ID_TO_PROTOCOL &&
-    CANONICAL_ID_TO_PROTOCOL[model as keyof typeof CANONICAL_ID_TO_PROTOCOL] === 'openai'
+  return getBuiltInModelProtocol(model) === 'openai'
 }

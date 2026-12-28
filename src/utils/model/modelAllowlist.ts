@@ -1,13 +1,27 @@
+import {
+  getOrchestratorRoleConfig,
+  isOrchestratorModel,
+  normalizeOrchestratorConfig,
+  type OrchestratorConfig,
+  type OrchestratorPhase,
+} from '../orchestrator.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
+import type { SettingsJson } from '../settings/types.js'
 import { isModelAlias, isModelFamilyAlias } from './aliases.js'
-import { parseUserSpecifiedModel } from './model.js'
+import { stripModelContextSuffix } from './configs.js'
+import { normalizeModelStringForAPI, parseUserSpecifiedModel } from './model.js'
 import { resolveOverriddenModel } from './modelStrings.js'
+import { getRequestModelId } from './providers.js'
 
 /**
  * Check if a model belongs to a given family by checking if its name
  * (or resolved name) contains the family identifier.
  */
 function modelBelongsToFamily(model: string, family: string): boolean {
+  // The moonshot alias resolves to a Kimi ID with no "moonshot" substring.
+  if (family === 'moonshot' && model === parseUserSpecifiedModel(family)) {
+    return true
+  }
   if (model.includes(family)) {
     return true
   }
@@ -70,6 +84,7 @@ function familyHasSpecificEntries(
     if (isModelFamilyAlias(entry)) {
       continue
     }
+    if (family === 'moonshot' && entry.startsWith('kimi-')) return true
     // Check if entry is a version-qualified variant of this family
     // e.g., "opus-4-5" or "claude-opus-4-5-20251101" for the "opus" family
     // Must match at a segment boundary (followed by '-' or end) to avoid
@@ -84,6 +99,65 @@ function familyHasSpecificEntries(
     }
   }
   return false
+}
+
+// OPENAI_MODEL can override a model after selection. Check both
+// the configured ID and the model that will receive the conversation.
+export function getBlockedModelTarget(
+  model: string,
+  availableModels: readonly string[] | undefined = getSettings_DEPRECATED()
+    ?.availableModels,
+): string | undefined {
+  if (!availableModels) return
+  // Window tags are client options. Keep explicitly tagged entries working
+  // while also accepting the configured base model.
+  const base = stripModelContextSuffix(model.trim())
+  if (
+    !isAllowedByList(resolveOverriddenModel(model), availableModels) &&
+    (base === model ||
+      !isAllowedByList(resolveOverriddenModel(base), availableModels))
+  ) {
+    return model
+  }
+  // Resolve aliases before provider routing, including mixed case and tags.
+  // Preserve case and the custom: namespace on all other model IDs.
+  const alias = base.toLowerCase()
+  const resolved = isModelAlias(alias) ? parseUserSpecifiedModel(alias) : model
+  const target = getRequestModelId(resolved)
+  if (
+    target !== normalizeModelStringForAPI(resolved) &&
+    !isAllowedByList(resolveOverriddenModel(target), availableModels)
+  ) {
+    return target
+  }
+}
+
+// Session overrides and reloads can make the actual pair different from the
+// saved Orchestrator selection.
+export function getOrchestratorModelError(
+  config: OrchestratorConfig,
+  availableModels = getSettings_DEPRECATED()?.availableModels,
+): string | undefined {
+  if (!availableModels) return
+  for (const role of ['planner', 'executor'] as const) {
+    const blocked = getBlockedModelTarget(config[role].model, availableModels)
+    if (blocked !== undefined) {
+      return `Orchestrator ${role} model "${blocked}" is not allowed by availableModels. Choose an allowed pair in /model or update your orchestrator settings.`
+    }
+  }
+}
+
+/** Guard requests that resolve the mode outside the main query loop. */
+export function resolveAllowedOrchestratorModel(
+  model: string,
+  config: SettingsJson['orchestrator'],
+  phase: OrchestratorPhase = 'planning',
+): string {
+  if (!isOrchestratorModel(model)) return model
+  const pair = normalizeOrchestratorConfig(config)
+  const error = getOrchestratorModelError(pair)
+  if (error) throw new Error(error)
+  return getOrchestratorRoleConfig(pair, phase).model
 }
 
 /**
@@ -108,8 +182,28 @@ export function isModelAllowed(model: string): boolean {
   }
 
   const resolvedModel = resolveOverriddenModel(model)
-  const normalizedModel = resolvedModel.trim().toLowerCase()
-  const normalizedAllowlist = availableModels.map(m => m.trim().toLowerCase())
+  if (isOrchestratorModel(resolvedModel)) {
+    const config = normalizeOrchestratorConfig(settings.orchestrator)
+    return !getOrchestratorModelError(config, availableModels)
+  }
+  return getBlockedModelTarget(model, availableModels) === undefined
+}
+
+// A tagged family alias selects one model. Keep its tag when comparing the
+// picker input with the concrete ID that reaches the query loop.
+function normalizeAllowlistId(model: string): string {
+  const id = model.trim().toLowerCase()
+  const base = stripModelContextSuffix(id)
+  if (base === id || !isModelAlias(base)) return id
+  return parseUserSpecifiedModel(base).toLowerCase() + id.slice(base.length)
+}
+
+function isAllowedByList(
+  model: string,
+  availableModels: readonly string[],
+): boolean {
+  const normalizedModel = normalizeAllowlistId(model)
+  const normalizedAllowlist = availableModels.map(normalizeAllowlistId)
 
   // Direct match (alias-to-alias or full-name-to-full-name)
   // Skip family aliases that have been narrowed by specific entries —

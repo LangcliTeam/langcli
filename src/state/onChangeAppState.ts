@@ -5,6 +5,7 @@ import {
   clearGcpCredentialsCache,
 } from '../utils/auth.js'
 import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
+import { LANGROUTER_AUTO_CONFIG } from '../utils/model/configs.js'
 import { toError } from '../utils/errors.js'
 import { logError } from '../utils/log.js'
 import { applyConfigEnvironmentVariables } from '../utils/managedEnv.js'
@@ -17,7 +18,11 @@ import {
   notifySessionMetadataChanged,
   type SessionExternalMetadata,
 } from '../utils/sessionState.js'
-import { updateSettingsForSource } from '../utils/settings/settings.js'
+import {
+  getInitialSettings,
+  getSettingsForSource,
+  updateSettingsForSource,
+} from '../utils/settings/settings.js'
 import type { AppState } from './AppStateStore.js'
 
 // Inverse of the push below — restore on worker restart.
@@ -91,23 +96,20 @@ export function onChangeAppState({
     notifyPermissionModeChanged(newMode)
   }
 
-  // mainLoopModel: remove it from settings?
-  if (
-    newState.mainLoopModel !== oldState.mainLoopModel &&
-    newState.mainLoopModel === null
-  ) {
-    // Remove from settings
-    updateSettingsForSource('userSettings', { model: undefined })
-    setMainLoopModelOverride(null)
-  }
-
-  // mainLoopModel: add it to settings?
-  if (
-    newState.mainLoopModel !== oldState.mainLoopModel &&
-    newState.mainLoopModel !== null
-  ) {
-    // Save to settings
-    updateSettingsForSource('userSettings', { model: newState.mainLoopModel })
+  if (newState.mainLoopModel !== oldState.mainLoopModel) {
+    // Picker selections already committed at their owning layer. Keep the
+    // legacy write for other callers only when the effective setting differs.
+    const model = newState.mainLoopModel ?? undefined
+    const saved = getInitialSettings().model
+    const savedAtSource =
+      saved === model ||
+      (model === undefined && saved === LANGROUTER_AUTO_CONFIG)
+    if (
+      !savedAtSource &&
+      getSettingsForSource('userSettings')?.model !== model
+    ) {
+      updateSettingsForSource('userSettings', { model })
+    }
     setMainLoopModelOverride(newState.mainLoopModel)
   }
 

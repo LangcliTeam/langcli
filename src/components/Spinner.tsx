@@ -35,7 +35,12 @@ import { isInProcessTeammateTask } from '../tasks/InProcessTeammateTask/types.js
 import { isBackgroundTask } from '../tasks/types.js'
 import { getAllInProcessTeammateTasks } from '../tasks/InProcessTeammateTask/InProcessTeammateTask.js'
 import { getEffortSuffix } from '../utils/effort.js'
-import { getMainLoopModel } from '../utils/model/model.js'
+import { useMainLoopModel } from '../hooks/useMainLoopModel.js'
+import {
+  isOrchestratorModel,
+  normalizeOrchestratorConfig,
+} from '../utils/orchestrator.js'
+import { renderModelName } from '../utils/model/model.js'
 import { getViewedTeammateTask } from '../state/selectors.js'
 import { TEARDROP_ASTERISK } from '../constants/figures.js'
 import figures from 'figures'
@@ -226,7 +231,28 @@ function SpinnerWithVerbInner({
   }, [mode])
 
   const effortValue = useAppState(s => s.effortValue)
-  const effortSuffix = getEffortSuffix(getMainLoopModel(), effortValue)
+  const orchestratorPhase = useAppState(s => s.orchestratorPhase)
+  const orchestratorConfig = useAppState(s => s.orchestratorConfig)
+  const activeMainModel = useMainLoopModel()
+  const normalizedOrchestratorConfig = orchestratorPhase
+    ? normalizeOrchestratorConfig(orchestratorConfig)
+    : undefined
+  const orchestratorPhaseLabel =
+    orchestratorPhase && normalizedOrchestratorConfig
+      ? `${orchestratorPhase === 'planning' ? 'Planning' : 'Executing'} · ${renderModelName(
+          orchestratorPhase === 'planning'
+            ? normalizedOrchestratorConfig.planner.model
+            : normalizedOrchestratorConfig.executor.model,
+        )}`
+      : null
+  const effectiveSpinnerSuffix = orchestratorPhaseLabel
+    ? spinnerSuffix
+      ? `${orchestratorPhaseLabel} · ${spinnerSuffix}`
+      : orchestratorPhaseLabel
+    : spinnerSuffix
+  const effortSuffix = isOrchestratorModel(activeMainModel)
+    ? ''
+    : getEffortSuffix(activeMainModel, effortValue)
 
   // Check if any running in-process teammates exist (needed for both modes)
   const runningTeammates = getAllInProcessTeammateTasks(tasks).filter(
@@ -386,7 +412,7 @@ function SpinnerWithVerbInner({
         loadingStartTimeRef={loadingStartTimeRef}
         totalPausedMsRef={totalPausedMsRef}
         pauseStartTimeRef={pauseStartTimeRef}
-        spinnerSuffix={spinnerSuffix}
+        spinnerSuffix={effectiveSpinnerSuffix}
         verbose={verbose}
         columns={columns}
         hasRunningTeammates={hasRunningTeammates}

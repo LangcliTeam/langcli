@@ -649,8 +649,7 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
 
     // Extract metadata from the command
     const allowedTools = processedCommand.allowedTools || []
-    const model = processedCommand.model
-    const effort = command?.type === 'prompt' ? command.effort : undefined
+    const { model, effort } = processedCommand
 
     const isBuiltIn = builtInCommandNames().has(commandName)
     const isBundled = command?.type === 'prompt' && command.source === 'bundled'

@@ -12,6 +12,7 @@ import { WEB_SEARCH_TOOL_NAME } from '../../tools/WebSearchTool/prompt.js'
 import type { Message } from '../../types/message.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { getMainLoopModel } from '../../utils/model/model.js'
+import { resolveConcreteModelForOrchestrator } from '../../utils/orchestrator.js'
 import { SHELL_TOOL_NAMES } from '../../utils/shell/shellToolUtils.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import {
@@ -275,7 +276,13 @@ export async function microcompactMessages(
   // thread to try deleting tools that don't exist in its own conversation.
   if (feature('CACHED_MICROCOMPACT')) {
     const mod = await getCachedMCModule()
-    const model = toolUseContext?.options.mainLoopModel ?? getMainLoopModel()
+    const rawModel = toolUseContext?.options.mainLoopModel ?? getMainLoopModel()
+    const appState = toolUseContext?.getAppState()
+    const model = resolveConcreteModelForOrchestrator(
+      rawModel,
+      appState?.orchestratorConfig,
+      appState?.orchestratorPhase ?? 'planning',
+    )
     if (
       mod.isCachedMicrocompactEnabled() &&
       mod.isModelSupportedForCacheEditing(model) &&

@@ -100,14 +100,15 @@ export function modelSupportsThinking(model: string): boolean {
   // IMPORTANT: Do not change thinking support without notifying the model
   // launch DRI and research. This can greatly affect model quality and bashing.
   const canonical = getCanonicalName(model)
-  const provider = getAPIProvider()
+  const provider = getAPIProvider(model)
   // 1P and Foundry: all Claude 4+ models (including Haiku 4.5)
   if (provider === 'foundry' || provider === 'firstParty') {
     return !canonical.includes('claude-3-')
   }
-  // 3P (Bedrock/Vertex): only Opus 4+, Sonnet 4+, and custom models (deepseek, moonshot, minimax)
+  // 3P (Bedrock/Vertex): only Opus 4+/5+, Sonnet 4+, and custom models (deepseek, moonshot, minimax)
   return (
     canonical.includes('sonnet-4') ||
+    canonical.includes('opus-5') ||
     canonical.includes('opus-4') ||
     canonical.includes('deepseek') ||
     canonical.includes('kimi') ||

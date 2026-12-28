@@ -10,6 +10,7 @@ import {
 } from '../../Tool.js'
 import type { GroupedToolUseMessage } from '../../types/message.js'
 import type { buildMessageLookups } from '../../utils/messages.js'
+import { findOrchestratorBuiltInTool } from '../../utils/orchestratorTools.js'
 
 type Props = {
   message: GroupedToolUseMessage
@@ -26,7 +27,9 @@ export function GroupedToolUseContent({
   inProgressToolUseIDs,
   shouldAnimate,
 }: Props): React.ReactNode {
-  const tool = findToolByName(tools, message.toolName)
+  const tool =
+    findToolByName(tools, message.toolName) ??
+    findOrchestratorBuiltInTool(message.toolName)
   if (!tool?.renderGroupedToolUse) {
     return null
   }

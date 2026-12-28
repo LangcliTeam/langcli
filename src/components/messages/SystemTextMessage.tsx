@@ -133,10 +133,18 @@ export function SystemTextMessage({
     )
   }
 
-  // Stop hook summaries should always be visible
+  // Stop hook summaries and Orchestrator transition notices should always be visible
   const isStopHookSummary = message.subtype === 'stop_hook_summary'
+  const isOrchestratorNotice =
+    typeof message.content === 'string' &&
+    message.content.startsWith('Orchestrator: ')
 
-  if (!isStopHookSummary && !verbose && message.level === 'info') {
+  if (
+    !isStopHookSummary &&
+    !isOrchestratorNotice &&
+    !verbose &&
+    message.level === 'info'
+  ) {
     return null
   }
 
@@ -161,6 +169,16 @@ export function SystemTextMessage({
   if (typeof content !== 'string') {
     return null
   }
+  if (isOrchestratorNotice) {
+    return (
+      <OrchestratorTransitionNotice
+        content={content}
+        isEscalation={message.level === 'warning'}
+        addMargin={addMargin}
+        backgroundColor={bg}
+      />
+    )
+  }
   return (
     <Box flexDirection="row" width="100%">
       <SystemTextMessageInner
@@ -170,6 +188,73 @@ export function SystemTextMessage({
         color={message.level === 'warning' ? 'warning' : undefined}
         dimColor={message.level === 'info'}
       />
+    </Box>
+  )
+}
+
+function OrchestratorTransitionNotice({
+  content,
+  isEscalation,
+  addMargin,
+  backgroundColor,
+}: {
+  content: string
+  isEscalation: boolean
+  addMargin: boolean
+  backgroundColor?: React.ComponentProps<typeof Box>['backgroundColor']
+}): React.ReactNode {
+  const match = content.match(
+    /^Orchestrator: (handed off|auto-escalated|escalated) from (.+?) (?:back )?to ([^(\n]+?)(?: \(([\s\S]+)\))?$/,
+  )
+  if (!match) {
+    return (
+      <Box
+        marginTop={addMargin ? 1 : 0}
+        paddingRight={2}
+        width="100%"
+        backgroundColor={backgroundColor}
+      >
+        <Text wrap="wrap">
+          <Text color={isEscalation ? 'warning' : 'claude'} bold>
+            {isEscalation ? '↺' : figures.pointer} Orchestrator
+          </Text>
+          <Text dimColor>
+            {' '}
+            · {content.replace(/^Orchestrator:\s*/, '').replace(/\s*\n\s*/g, ' ')}
+          </Text>
+        </Text>
+      </Box>
+    )
+  }
+  const [, action, fromModel, toModel, rawReason] = match
+  const reason = rawReason?.replace(/\s*\n\s*/g, ' ')
+  const verb =
+    action === 'handed off'
+      ? 'Handoff'
+      : action === 'auto-escalated'
+        ? 'Auto-escalate'
+        : 'Escalate'
+  return (
+    <Box
+      marginTop={addMargin ? 1 : 0}
+      paddingRight={2}
+      width="100%"
+      backgroundColor={backgroundColor}
+    >
+      <Text wrap="wrap">
+        <Text color={isEscalation ? 'warning' : 'claude'} bold>
+          {isEscalation ? '↺' : figures.pointer} Orchestrator
+        </Text>
+        <Text dimColor> · </Text>
+        <Text bold color={isEscalation ? 'warning' : undefined}>
+          {verb}
+        </Text>
+        <Text dimColor>
+          {' '}
+          {fromModel} {figures.arrowRight} {toModel}
+        </Text>
+        {reason ? <Text dimColor> · {reason}</Text> : null}
+      </Text>
     </Box>
   )
 }

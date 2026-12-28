@@ -28,16 +28,17 @@ import {
 import { isBuiltInOpenAIModel } from '../../../utils/model/configs.js'
 import { anthropicMessagesToOpenAI, resolveOpenAIModel, adaptOpenAIStreamToAnthropic, anthropicToolsToOpenAI, anthropicToolChoiceToOpenAI } from '@ant/model-provider'
 import { normalizeMessagesForAPI } from '../../../utils/messages.js'
-import { toolToAPISchema } from '../../../utils/api.js'
-import {
-  getEmptyToolPermissionContext,
-  toolMatchesName,
-} from '../../../Tool.js'
+import { prepareToolsForRequest, type PreparedTools } from '../prepareTools.js'
 import { logForDebugging } from '../../../utils/debug.js'
 import { addToTotalSessionCost } from '../../../cost-tracker.js'
 import { calculateUSDCost } from '../../../utils/modelCost.js'
 import { isOpenAIThinkingEnabled, resolveOpenAIMaxTokens, buildOpenAIRequestBody } from './requestBody.js'
-import { resolveAppliedEffort } from '../../../utils/effort.js'
+import {
+  clampEffortToSupported,
+  convertEffortValueToLevel,
+  modelSupportsEffort,
+  resolveAppliedEffort,
+} from '../../../utils/effort.js'
 import { recordLLMObservation } from '../../../services/langfuse/tracing.js'
 import { convertMessagesToLangfuse, convertOutputToLangfuse, convertToolsToLangfuse } from '../../../services/langfuse/convert.js'
 export { isOpenAIThinkingEnabled, resolveOpenAIMaxTokens, buildOpenAIRequestBody }
@@ -51,16 +52,8 @@ import {
   normalizeContentFromAPI,
 } from '../../../utils/messages.js'
 import type { SDKAssistantMessageError } from '../../../entrypoints/agentSdkTypes.js'
-import {
-  isToolSearchEnabled,
-  extractDiscoveredToolNames,
-  isDeferredToolsDeltaEnabled,
-} from '../../../utils/toolSearch.js'
-import {
-  formatDeferredToolLine,
-  isDeferredTool,
-  TOOL_SEARCH_TOOL_NAME,
-} from '../../../tools/ToolSearchTool/prompt.js'
+import { isDeferredToolsDeltaEnabled } from '../../../utils/toolSearch.js'
+import { formatDeferredToolLine } from '../../../tools/ToolSearchTool/prompt.js'
 //import { logError } from 'src/utils/log.js'
 
 /**
@@ -177,66 +170,25 @@ export async function* queryModelOpenAI(
   signal: AbortSignal,
   options: Options,
   thinkingConfig?: ThinkingConfig,
+  preparedTools?: PreparedTools,
 ): AsyncGenerator<
   StreamEvent | AssistantMessage | SystemAPIErrorMessage,
   void
 > {
   let useJoyshipAuth = false
   try {
-    // 1. Resolve model name
+    // Resolve model name
     const openaiModel = resolveOpenAIModel(options.model)
 
-    // 2. Normalize messages using shared preprocessing
-    const messagesForAPI = normalizeMessagesForAPI(messages, tools)
+    // The shared request path has already normalized the history and selected
+    // schemas. Direct adapter callers use the same policy exactly once.
+    const { useToolSearch, deferredToolNames, filteredTools, toolSchemas } =
+      preparedTools ?? (await prepareToolsForRequest(messages, tools, options))
+    const messagesForAPI = preparedTools
+      ? messages
+      : normalizeMessagesForAPI(messages, filteredTools)
 
-    // 3. Check if tool search is enabled (similar to Anthropic path)
-    const useToolSearch = await isToolSearchEnabled(
-      options.model,
-      tools,
-      options.getToolPermissionContext ||
-        (async () => getEmptyToolPermissionContext()),
-      options.agents || [],
-      options.querySource,
-    )
-
-    // 4. Build deferred tools set (similar to Anthropic path)
-    const deferredToolNames = new Set<string>()
-    if (useToolSearch) {
-      for (const t of tools) {
-        if (isDeferredTool(t)) deferredToolNames.add(t.name)
-      }
-    }
-
-    // 5. Filter tools (similar to Anthropic path)
-    let filteredTools = tools
-    if (useToolSearch && deferredToolNames.size > 0) {
-      const discoveredToolNames = extractDiscoveredToolNames(messages)
-
-      filteredTools = tools.filter(tool => {
-        // Always include non-deferred tools
-        if (!deferredToolNames.has(tool.name)) return true
-        // Always include ToolSearchTool (so it can discover more tools)
-        if (toolMatchesName(tool, TOOL_SEARCH_TOOL_NAME)) return true
-        // Only include deferred tools that have been discovered
-        return discoveredToolNames.has(tool.name)
-      })
-    }
-
-    // 6. Build tool schemas with deferLoading flag
-    const toolSchemas = await Promise.all(
-      filteredTools.map(tool =>
-        toolToAPISchema(tool, {
-          getToolPermissionContext: options.getToolPermissionContext,
-          tools,
-          agents: options.agents,
-          allowedAgentTypes: options.allowedAgentTypes,
-          model: options.model,
-          deferLoading: useToolSearch && deferredToolNames.has(tool.name),
-        }),
-      ),
-    )
-
-    // 7. Filter out non-standard tools (server tools like advisor)
+    // Filter out non-standard tools (server tools like advisor)
     const standardTools = toolSchemas.filter(
       (t): t is BetaToolUnion & { type: string } => {
         const anyT = t as unknown as Record<string, unknown>
@@ -246,7 +198,7 @@ export async function* queryModelOpenAI(
       },
     )
 
-    // 8. Convert messages and tools to OpenAI format
+    // Convert messages and tools to OpenAI format
     // Respect thinkingConfig: if explicitly disabled by the caller, disable
     // thinking even if the model supports it. This is critical for callers
     // like queryHaiku that pass thinkingConfig: { type: 'disabled' }.
@@ -261,15 +213,20 @@ export async function* queryModelOpenAI(
       deferredToolNames,
       useToolSearch,
     )
+    const isStrictOpenAI = openaiModel.toLowerCase().includes('gpt-')
     const openaiMessages = anthropicMessagesToOpenAI(
       messagesWithDeferredToolList,
       systemPrompt,
-      { enableThinking },
+      {
+        enableThinking,
+        includeReasoningContent: !isStrictOpenAI,
+        padEmptyReasoningContent: !isStrictOpenAI,
+      },
     )
     const openaiTools = anthropicToolsToOpenAI(standardTools)
     const openaiToolChoice = anthropicToolChoiceToOpenAI(options.toolChoice)
 
-    // 9. Log tool filtering details
+    // Log tool filtering details
     if (useToolSearch) {
       const includedDeferredTools = filteredTools.filter(t =>
         deferredToolNames.has(t.name),
@@ -283,7 +240,7 @@ export async function* queryModelOpenAI(
       )
     }
 
-    // 10. Compute max_tokens — required by most OpenAI-compatible endpoints.
+    // Compute max_tokens — required by most OpenAI-compatible endpoints.
     //     Without this the server uses a tiny default, and when
     //     thinking is enabled the thinking phase consumes the entire budget
     //     leaving no tokens for the final response.
@@ -303,7 +260,7 @@ export async function* queryModelOpenAI(
     const { upperLimit } = getModelMaxOutputTokens(openaiModel)
     const maxTokens = resolveOpenAIMaxTokens(upperLimit, options.maxOutputTokensOverride)
 
-    // 11. Refresh Joyship OAuth token if active and get client
+    // Refresh Joyship OAuth token if active and get client
     useJoyshipAuth =
       isBuiltInOpenAIModel(options.model) && isJoyshipAuthActive()
     const joyshipAccessToken = useJoyshipAuth
@@ -322,10 +279,20 @@ export async function* queryModelOpenAI(
       `[OpenAI] Request body model=${openaiModel}, max_tokens=${maxTokens}, baseURL=${(client as any).baseURL || 'default'}`,
     )
 
-    // Resolve effort for this model so max/xhigh are downgraded when unsupported.
-    const effortValue = resolveAppliedEffort(options.model, options.effortValue)
+    // Resolve effort only when the model supports it and thinking isn't disabled.
+    const effortValue =
+      modelSupportsEffort(options.model) && thinkingConfig?.type !== 'disabled'
+        ? options.skipEffortEnvOverride
+          ? options.effortValue !== undefined
+            ? clampEffortToSupported(
+                options.model,
+                convertEffortValueToLevel(options.effortValue),
+              )
+            : undefined
+          : resolveAppliedEffort(options.model, options.effortValue)
+        : undefined
 
-    // 12. Build request body
+    // Build request body
     const requestBody = buildOpenAIRequestBody({
       model: openaiModel,
       originalModel: options.model,
@@ -371,7 +338,7 @@ export async function* queryModelOpenAI(
       }
     }
 
-    // 12. Convert OpenAI stream to Anthropic events, then process into
+    // Convert OpenAI stream to Anthropic events, then process into
     //     AssistantMessage + StreamEvent (matching the Anthropic path behavior)
     const adaptedStream = adaptOpenAIStreamToAnthropic(stream, openaiModel)
 

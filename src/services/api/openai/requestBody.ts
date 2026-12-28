@@ -100,6 +100,11 @@ export function buildOpenAIRequestBody(params: {
   // Defensive: strip custom: prefix if present (resolveOpenAIModel should have
   // already done this, but the compiled build sometimes fails to do so)
   const apiModel = model.startsWith('custom:') ? model.slice(7) : model
+  // GPT-6.x and Kimi K3.1 Pro use top-level reasoning_effort instead of
+  // DeepSeek-style `thinking` / `chat_template_kwargs` fields.
+  const apiModelLower = apiModel.toLowerCase()
+  const injectDeepSeekThinking =
+    !apiModelLower.includes('gpt-') && !apiModelLower.includes('kimi-k3.1-pro')
 
   return {
     model: apiModel,
@@ -113,23 +118,25 @@ export function buildOpenAIRequestBody(params: {
     stream_options: { include_usage: true },
     // DeepSeek thinking mode: enable chain-of-thought output.
     // When active, temperature/top_p/presence_penalty/frequency_penalty are ignored by DeepSeek.
-    ...(enableThinking && {
+    ...(injectDeepSeekThinking && enableThinking && {
       // Official DeepSeek API format
       thinking: { type: 'enabled' },
       // Self-hosted DeepSeek-V3.2 format
       //enable_thinking: true,
       chat_template_kwargs: { thinking: true },
     }),
-    ...((enableThinking === false) && {
+    ...(injectDeepSeekThinking && enableThinking === false && {
       // Official DeepSeek API format
       thinking: { type: 'disabled' },
       // Self-hosted DeepSeek-V3.2 format
       //enable_thinking: false,
       chat_template_kwargs: { thinking: false },
     }),
-    // Only send temperature when thinking mode is off (DeepSeek ignores it anyway,
-    // but other providers may respect it)
-    ...(!enableThinking && temperature !== undefined && {
+    // Omit temperature when thinking mode is active OR when reasoning_effort is set
+    // (strict OpenAI reasoning endpoints reject temperature alongside reasoning_effort).
+    ...((!enableThinking || !injectDeepSeekThinking) &&
+      reasoningEffort === undefined &&
+      temperature !== undefined && {
       temperature,
     }),
     ...(topP !== undefined && { top_p: topP }),

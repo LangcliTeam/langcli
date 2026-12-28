@@ -1077,6 +1077,26 @@ export const SettingsSchema = lazySchema(() =>
             'Useful for enterprise administrators to add organization-specific context ' +
             '(e.g., "All plugins from our internal marketplace are vetted and approved.").',
         ),
+      orchestrator: z
+        .object({
+          planner: z
+            .object({
+              model: z.string().optional(),
+              effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+            })
+            .optional(),
+          executor: z
+            .object({
+              model: z.string().optional(),
+              effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
+            })
+            .optional(),
+        })
+        .optional()
+        .catch(undefined)
+        .describe(
+          'Planner and executor models and effort levels for Orchestrator mode.',
+        ),
       modelProviders: ModelProvidersSchema().optional().describe(
         'Custom model provider configurations. ' +
           'Supports openai, anthropic, and gemini as provider keys. ' +

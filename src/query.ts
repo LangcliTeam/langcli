@@ -80,8 +80,39 @@ import { notifyCommandLifecycle } from './utils/commandLifecycle.js'
 import { headlessProfilerCheckpoint } from './utils/headlessProfiler.js'
 import {
   getRuntimeMainLoopModel,
+  parseUserSpecifiedModel,
   renderModelName,
 } from './utils/model/model.js'
+import { LANGROUTER_AUTO_CONFIG } from './utils/model/configs.js'
+import {
+  getModelIdentitySection,
+  replaceModelIdentitySection,
+} from './utils/model/modelIdentity.js'
+import { getAPIProvider, getRequestModelId } from './utils/model/providers.js'
+import { getPlanFilePath } from './utils/plans.js'
+import {
+  getBlockedModelTarget,
+  getOrchestratorModelError,
+} from './utils/model/modelAllowlist.js'
+import {
+  clampEffortToSupported,
+} from './utils/effort.js'
+import {
+  getOrchestratorRoleConfig,
+  isOrchestratorModel,
+  normalizeOrchestratorConfig,
+  ORCHESTRATOR_MAX_HANDOFFS,
+  ORCHESTRATOR_MODEL_ID,
+  type OrchestratorPhase,
+  resolveConcreteModelForOrchestrator,
+} from './utils/orchestrator.js'
+import {
+  buildOrchestratorSystemPromptAddendum,
+  buildOrchestratorTools,
+  evaluateOrchestratorTransition,
+  formatExecutorToolsSummary,
+  withoutOrchestratorTools,
+} from './utils/orchestratorTools.js'
 import {
   doesMostRecentAssistantMessageExceed200k,
   finalContextTokensFromLastResponse,
@@ -115,6 +146,7 @@ import {
   collectToolResultContents,
   ToolCallRepetitionTracker,
 } from './query/toolCallRepetition.js'
+import { ToolUseIdTracker } from './query/toolUseIds.js'
 import { count } from './utils/array.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -192,6 +224,8 @@ export type QueryParams = {
   canUseTool: CanUseToolFn
   toolUseContext: ToolUseContext
   fallbackModel?: string
+  // The UI approved a plan and cleared the previous conversation.
+  approvedPlan?: string
   querySource: QuerySource
   maxOutputTokensOverride?: number
   maxTurns?: number
@@ -304,6 +338,60 @@ async function* queryLoop(
   // across consecutive turns. Spans loop iterations so it must live outside the
   // while body. See toolCallRepetition.ts for the observed failure mode.
   const toolRepetitionTracker = new ToolCallRepetitionTracker()
+  const toolUseIds = new ToolUseIdTracker(params.messages)
+
+  // Orchestrator single-loop state (Option A: shared context, dynamic handoff).
+  const initialModel = params.toolUseContext.options.mainLoopModel
+  const startedInOrchestrator =
+    !params.toolUseContext.agentId && isOrchestratorModel(initialModel)
+  let orchestratorActive = startedInOrchestrator
+  let orchestratorBaseTools = params.toolUseContext.options.tools
+  let orchestratorPhase: OrchestratorPhase = 'planning'
+  let orchestratorHandoffCount = 0
+  let fallbackConsumed = false
+  let orchestratorConsecutiveErrors = 0
+  let orchestratorActivePlan: string | undefined = undefined
+  const setOrchestratorPhase = (nextPhase: OrchestratorPhase | undefined) => {
+    if (!orchestratorActive || state.toolUseContext.agentId) return
+    state.toolUseContext.setAppState?.(prev => {
+      if (prev.orchestratorPhase === nextPhase) return prev
+      return { ...prev, orchestratorPhase: nextPhase }
+    })
+  }
+  // A slash command can change the model before query starts, and a Skill
+  // can change it between tool batches. Check the current selection in both
+  // single-model and role loops, including forks and post-fallback turns.
+  function selectionError(ctx: ToolUseContext): string | undefined {
+    const model = ctx.options.mainLoopModel
+    if (orchestratorActive || isOrchestratorModel(model)) {
+      return getOrchestratorModelError(
+        normalizeOrchestratorConfig(ctx.getAppState().orchestratorConfig),
+      )
+    }
+    // An empty list still allows the default, but not an OPENAI_MODEL redirect.
+    if (model === LANGROUTER_AUTO_CONFIG && getRequestModelId(model) === model)
+      return
+    const blocked = getBlockedModelTarget(model)
+    if (blocked !== undefined) {
+      return `Model "${blocked}" is not allowed by availableModels.`
+    }
+  }
+  function* rejectSelection(content: string) {
+    yield createAssistantAPIErrorMessage({ content, error: 'invalid_request' })
+    return { reason: 'model_not_allowed' } as const
+  }
+  // Prefetch and compaction may themselves make requests.
+  const initialError = selectionError(state.toolUseContext)
+  if (initialError) return yield* rejectSelection(initialError)
+  if (orchestratorActive) {
+    const initial = state.toolUseContext.getAppState()
+    if (params.approvedPlan && initial.toolPermissionContext.mode !== 'plan') {
+      orchestratorPhase = 'executing'
+      orchestratorActivePlan = params.approvedPlan
+      orchestratorHandoffCount = 1
+    }
+    setOrchestratorPhase(orchestratorPhase)
+  }
 
   // Fired once per user turn — the prompt is invariant across loop iterations,
   // so per-iteration firing would ask sideQuery the same question N times.
@@ -314,12 +402,17 @@ async function* queryLoop(
     state.toolUseContext,
   )
 
+  try {
   // eslint-disable-next-line no-constant-condition
   while (true) {
     // Destructure state at the top of each iteration. toolUseContext alone
     // is reassigned within an iteration (queryTracking, messages updates);
     // the rest are read-only between continue sites.
     let { toolUseContext } = state
+    if (state.transition) {
+      const error = selectionError(toolUseContext)
+      if (error) return yield* rejectSelection(error)
+    }
     const {
       messages,
       autoCompactTracking,
@@ -330,6 +423,30 @@ async function* queryLoop(
       stopHookActive,
       turnCount,
     } = state
+
+    // Reset to the pristine base tool pool before pre-call stages (tool result
+    // budget / autocompact) so mid-loop `continue` sites never carry stale
+    // phase-filtered tools or synthetic handoff tools into the next iteration.
+    if (toolUseContext.agentId) {
+      const tools = withoutOrchestratorTools(toolUseContext.options.tools)
+      if (tools !== toolUseContext.options.tools) {
+        toolUseContext = {
+          ...toolUseContext,
+          options: { ...toolUseContext.options, tools },
+        }
+      }
+    }
+    if (orchestratorActive && toolUseContext.options.tools !== orchestratorBaseTools) {
+      toolUseContext = {
+        ...toolUseContext,
+        options: {
+          ...toolUseContext.options,
+          tools: orchestratorBaseTools,
+          orchestratorPhase: undefined,
+          orchestratorPlanFilePath: undefined,
+        },
+      }
+    }
 
     // Skill discovery prefetch — per-iteration (uses findWritePivot guard
     // that returns early on non-write iterations). Discovery runs while the
@@ -568,25 +685,159 @@ async function* queryLoop(
     const toolUseBlocks: ToolUseBlock[] = []
     let needsFollowUp = false
 
+    const appState = toolUseContext.getAppState()
+    const permissionMode = appState.toolPermissionContext.mode
+    const nativePlanMode = orchestratorActive && permissionMode === 'plan'
+    const planFilePath = nativePlanMode ? getPlanFilePath() : undefined
+    if (nativePlanMode) {
+      orchestratorPhase = 'planning'
+      orchestratorActivePlan = undefined
+      orchestratorConsecutiveErrors = 0
+    }
+    const hadOrchestratorThisTurn = orchestratorActive
+    const getBaseToolUseContext = (
+      ctx: ToolUseContext,
+      concreteModel?: string,
+    ): ToolUseContext =>
+      hadOrchestratorThisTurn
+        ? {
+            ...ctx,
+            options: {
+              ...ctx.options,
+              tools: orchestratorBaseTools,
+              orchestratorPhase: undefined,
+              orchestratorPlanFilePath: undefined,
+              ...(concreteModel ? { mainLoopModel: concreteModel } : {}),
+            },
+          }
+        : ctx
+    const orchestratorConfig = orchestratorActive
+      ? normalizeOrchestratorConfig(appState.orchestratorConfig)
+      : undefined
+    // Recheck after asynchronous preparation, including on every handoff,
+    // because either the pair or availableModels may have been reloaded.
+    const error = selectionError(toolUseContext)
+    if (error) return yield* rejectSelection(error)
+    const orchestratorRole = orchestratorConfig
+      ? getOrchestratorRoleConfig(orchestratorConfig, orchestratorPhase)
+      : undefined
+    let effectiveTools =
+      orchestratorActive
+        ? buildOrchestratorTools(
+            orchestratorBaseTools,
+            orchestratorPhase,
+            orchestratorHandoffCount,
+            nativePlanMode,
+          )
+        : toolUseContext.options.tools
+    if (orchestratorActive) {
+      toolUseContext = {
+        ...toolUseContext,
+        options: {
+          ...toolUseContext.options,
+          tools: effectiveTools,
+          orchestratorPhase,
+          orchestratorPlanFilePath: planFilePath,
+        },
+      }
+      setOrchestratorPhase(orchestratorPhase)
+    }
+    let effectiveEffortValue = orchestratorRole
+      ? clampEffortToSupported(orchestratorRole.model, orchestratorRole.effort)
+      : appState.effortValue
+    let skipEffortEnvOverride = Boolean(orchestratorRole)
+    let currentModel = orchestratorRole
+      ? orchestratorRole.model
+      : resolveConcreteModelForOrchestrator(
+          getRuntimeMainLoopModel({
+            permissionMode,
+            mainLoopModel: toolUseContext.options.mainLoopModel,
+            exceeds200kTokens:
+              permissionMode === 'plan' &&
+              doesMostRecentAssistantMessageExceed200k(messagesForQuery),
+          }),
+          appState.orchestratorConfig,
+          appState.orchestratorPhase ?? 'planning',
+        )
+
+    // An inline Skill in a single-model loop selects a concrete role only.
+    // Its tools and children must inherit the same model as its request.
+    if (
+      !orchestratorActive &&
+      isOrchestratorModel(toolUseContext.options.mainLoopModel)
+    ) {
+      toolUseContext = {
+        ...toolUseContext,
+        options: { ...toolUseContext.options, mainLoopModel: currentModel },
+      }
+    }
+
+    function promptForModel(model: string) {
+      if (!startedInOrchestrator) {
+        return replaceModelIdentitySection(fullSystemPrompt, initialModel, model)
+      }
+      const identity = getModelIdentitySection(model)
+      return identity
+        ? asSystemPrompt([...fullSystemPrompt, identity])
+        : fullSystemPrompt
+    }
+    const modelPrompt = promptForModel(currentModel)
+    let effectiveSystemPrompt = orchestratorConfig
+      ? asSystemPrompt([
+          ...modelPrompt,
+          buildOrchestratorSystemPromptAddendum({
+            phase: orchestratorPhase,
+            planFilePath,
+            plannerModelName: renderModelName(
+              getRequestModelId(orchestratorConfig.planner.model),
+            ),
+            executorModelName: renderModelName(
+              getRequestModelId(orchestratorConfig.executor.model),
+            ),
+            activePlan: orchestratorActivePlan,
+            handoffCount: orchestratorHandoffCount,
+            executorToolNames:
+              orchestratorPhase === 'planning'
+                ? formatExecutorToolsSummary(orchestratorBaseTools)
+                : undefined,
+          }),
+        ])
+      : modelPrompt
+
+    // Resolve aliases and the role before comparing. The Executor may itself
+    // be the configured fallback, in which case it gets ordinary bounded retries.
+    let fallback = fallbackModel && !fallbackConsumed
+      ? resolveConcreteModelForOrchestrator(
+          parseUserSpecifiedModel(fallbackModel),
+          appState.orchestratorConfig,
+          orchestratorPhase,
+        )
+      : undefined
+    const selfFallback = fallback &&
+      getAPIProvider(fallback) === getAPIProvider(currentModel) &&
+      getRequestModelId(fallback) === getRequestModelId(currentModel)
+    if (
+      orchestratorActive &&
+      orchestratorPhase === 'planning' &&
+      selfFallback &&
+      turnCount === 1
+    ) {
+      yield createAssistantAPIErrorMessage({
+        content: `Fallback model resolves to the current Planner (${getRequestModelId(currentModel)}). Choose a different --fallback-model.`,
+        error: 'invalid_request',
+      })
+      return { reason: 'invalid_fallback' }
+    }
+
     queryCheckpoint('query_setup_start')
     const useStreamingToolExecution = config.gates.streamingToolExecution
     let streamingToolExecutor = useStreamingToolExecution
       ? new StreamingToolExecutor(
-          toolUseContext.options.tools,
+          effectiveTools,
           canUseTool,
           toolUseContext,
         )
       : null
-
-    const appState = toolUseContext.getAppState()
-    const permissionMode = appState.toolPermissionContext.mode
-    let currentModel = getRuntimeMainLoopModel({
-      permissionMode,
-      mainLoopModel: toolUseContext.options.mainLoopModel,
-      exceeds200kTokens:
-        permissionMode === 'plan' &&
-        doesMostRecentAssistantMessageExceed200k(messagesForQuery),
-    })
 
     queryCheckpoint('query_setup_end')
 
@@ -647,7 +898,7 @@ async function* queryLoop(
     ) {
       const { isAtBlockingLimit } = calculateTokenWarningState(
         tokenCountWithEstimation(messagesForQuery) - snipTokensFreed,
-        toolUseContext.options.mainLoopModel,
+        orchestratorActive ? ORCHESTRATOR_MODEL_ID : currentModel,
       )
       if (isAtBlockingLimit) {
         yield createAssistantAPIErrorMessage({
@@ -665,13 +916,14 @@ async function* queryLoop(
       while (attemptWithFallback) {
         attemptWithFallback = false
         try {
-          let streamingFallbackOccured = false
+          let streamingFallbackOccurred = false
+          toolUseIds.startResponse()
           queryCheckpoint('query_api_streaming_start')
           for await (const message of deps.callModel({
             messages: prependUserContext(messagesForQuery, userContext),
-            systemPrompt: fullSystemPrompt,
+            systemPrompt: effectiveSystemPrompt,
             thinkingConfig: toolUseContext.options.thinkingConfig,
-            tools: toolUseContext.options.tools,
+            tools: effectiveTools,
             signal: toolUseContext.abortController.signal,
             options: {
               async getToolPermissionContext() {
@@ -685,9 +937,9 @@ async function* queryLoop(
               toolChoice: undefined,
               isNonInteractiveSession:
                 toolUseContext.options.isNonInteractiveSession,
-              fallbackModel,
+              fallbackModel: fallbackConsumed || selfFallback ? undefined : fallback,
               onStreamingFallback: () => {
-                streamingFallbackOccured = true
+                streamingFallbackOccurred = true
               },
               querySource,
               agents: toolUseContext.options.agentDefinitions.activeAgents,
@@ -702,7 +954,8 @@ async function* queryLoop(
                 c => c.type === 'pending',
               ),
               queryTracking,
-              effortValue: appState.effortValue,
+              effortValue: effectiveEffortValue,
+              skipEffortEnvOverride,
               advisorModel: appState.advisorModel,
               skipCacheWrite,
               agentId: toolUseContext.agentId,
@@ -720,7 +973,9 @@ async function* queryLoop(
             // We won't use the tool_calls from the first attempt
             // We could.. but then we'd have to merge assistant messages
             // with different ids and double up on full the tool_results
-            if (streamingFallbackOccured) {
+            if (streamingFallbackOccurred) {
+              streamingFallbackOccurred = false
+              toolUseIds.startResponse()
               // Yield tombstones for orphaned messages so they're removed from UI and transcript.
               // These partial messages (especially thinking blocks) have invalid signatures
               // that would cause "thinking blocks cannot be modified" API errors.
@@ -750,14 +1005,15 @@ async function* queryLoop(
                 )
               }
             }
-            // Backfill tool_use inputs on a cloned message before yield so
-            // SDK stream output and transcript serialization see legacy/derived
-            // fields. The original `message` is left untouched for
-            // assistantMessages.push below — it flows back to the API and
-            // mutating it would break prompt caching (byte mismatch).
+            // The SDK, tool executor and next request must agree on each ID.
+            // Only backfill derived inputs on the yielded copy so the history
+            // sent back to the API keeps the original inputs for prompt caching.
             let yieldMessage: typeof message = message
-            if (message.type === 'assistant') {
+            if (message.type === 'stream_event') {
+              yieldMessage = toolUseIds.trackStreamEvent(message)
+            } else if (message.type === 'assistant') {
               const assistantMsg = message as AssistantMessage
+              toolUseIds.assignIds(assistantMsg)
               const contentArr = Array.isArray(assistantMsg.message?.content) ? assistantMsg.message.content as unknown as Array<{ type: string; input?: unknown; name?: string; [key: string]: unknown }> : []
               let clonedContent: typeof contentArr | undefined
               for (let i = 0; i < contentArr.length; i++) {
@@ -905,9 +1161,12 @@ async function* queryLoop(
             }
           }
         } catch (innerError) {
-          if (innerError instanceof FallbackTriggeredError && fallbackModel) {
-            // Fallback was triggered - switch model and retry
-            currentModel = fallbackModel
+          if (
+            innerError instanceof FallbackTriggeredError &&
+            fallback && !selfFallback && !fallbackConsumed
+          ) {
+            // One model switch per query, including later tool batches.
+            fallbackConsumed = true
             attemptWithFallback = true
 
             // Clear assistant messages since we'll retry the entire request
@@ -919,6 +1178,48 @@ async function* queryLoop(
             toolResults.length = 0
             toolUseBlocks.length = 0
             needsFollowUp = false
+
+            // Update tool use context with new model and leave Orchestrator cleanly
+            // BEFORE recreating StreamingToolExecutor so the retry gets base tools.
+            if (isOrchestratorModel(fallbackModel)) {
+              // The pair can change while the primary is being retried.
+              const pair = normalizeOrchestratorConfig(
+                toolUseContext.getAppState().orchestratorConfig,
+              )
+              const error = getOrchestratorModelError(pair)
+              if (error) return yield* rejectSelection(error)
+              fallback = getOrchestratorRoleConfig(pair, orchestratorPhase).model
+            } else {
+              const blocked = getBlockedModelTarget(fallback)
+              if (blocked !== undefined) {
+                return yield* rejectSelection(
+                  `Fallback model "${blocked}" is not allowed by availableModels.`,
+                )
+              }
+            }
+            currentModel = fallback
+            effectiveSystemPrompt = promptForModel(currentModel)
+            toolUseContext = {
+              ...toolUseContext,
+              options: {
+                ...toolUseContext.options,
+                mainLoopModel: fallback,
+                ...(orchestratorActive
+                  ? {
+                      tools: orchestratorBaseTools,
+                      orchestratorPhase: undefined,
+                      orchestratorPlanFilePath: undefined,
+                    }
+                  : {}),
+              },
+            }
+            if (orchestratorActive) {
+              setOrchestratorPhase(undefined)
+              orchestratorActive = false
+              effectiveTools = orchestratorBaseTools
+              effectiveEffortValue = appState.effortValue
+              skipEffortEnvOverride = false
+            }
 
             // Discard pending results from the failed attempt and create a
             // fresh executor. This prevents orphan tool_results (with old
@@ -932,9 +1233,6 @@ async function* queryLoop(
               )
             }
 
-            // Update tool use context with new model
-            toolUseContext.options.mainLoopModel = fallbackModel
-
             // Thinking signatures are model-bound: replaying a protected-thinking
             // block (e.g. capybara) to an unprotected fallback (e.g. opus) 400s.
             // Strip before retry so the fallback model gets clean history.
@@ -947,7 +1245,7 @@ async function* queryLoop(
               original_model:
                 innerError.originalModel as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
               fallback_model:
-                fallbackModel as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                fallback as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
               entrypoint:
                 'cli' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
               queryChainId: queryChainIdForAnalytics,
@@ -957,10 +1255,13 @@ async function* queryLoop(
             // Yield system message about fallback — use 'warning' level so
             // users see the notification without needing verbose mode
             yield createSystemMessage(
-              `Switched to ${renderModelName(innerError.fallbackModel)} due to high demand for ${renderModelName(innerError.originalModel)}`,
+              `Switched to ${renderModelName(fallback)} due to high demand for ${renderModelName(innerError.originalModel)}`,
               'warning',
             )
 
+            // The consumer may reload policy while handling the notice.
+            const error = selectionError(toolUseContext)
+            if (error) return yield* rejectSelection(error)
             continue
           }
           throw innerError
@@ -1140,7 +1441,7 @@ async function* queryLoop(
             systemPrompt,
             userContext,
             systemContext,
-            toolUseContext,
+            toolUseContext: getBaseToolUseContext(toolUseContext, currentModel),
             forkContextMessages: messagesForQuery,
           },
         })
@@ -1165,7 +1466,7 @@ async function* queryLoop(
           }
           const next: State = {
             messages: postCompactMessages,
-            toolUseContext,
+            toolUseContext: getBaseToolUseContext(toolUseContext),
             autoCompactTracking: undefined,
             maxOutputTokensRecoveryCount,
             hasAttemptedReactiveCompact: true,
@@ -1284,7 +1585,7 @@ async function* queryLoop(
         systemPrompt,
         userContext,
         systemContext,
-        toolUseContext,
+        getBaseToolUseContext(toolUseContext, currentModel),
         querySource,
         stopHookActive,
       )
@@ -1461,9 +1762,14 @@ async function* queryLoop(
     // interactive session the user can interrupt, so a false positive should
     // not end the turn by itself. If new input/notification is already queued
     // for this agent, consume it this turn instead of killing the agent.
+    const canOrchestratorEscalateRepetition =
+      orchestratorActive &&
+      orchestratorPhase === 'executing' &&
+      orchestratorHandoffCount < ORCHESTRATOR_MAX_HANDOFFS - 1
     const shouldAbortForRepetition =
       repetition.shouldAbort &&
       !hasPendingAddressedCommands &&
+      !canOrchestratorEscalateRepetition &&
       (toolUseContext.agentId !== undefined ||
         toolUseContext.options.isNonInteractiveSession)
     // Set when queued input resets the streak; suppresses a stale warning.
@@ -1764,9 +2070,80 @@ async function* queryLoop(
       }
     }
 
-    const toolUseContextWithQueryTracking = {
-      ...updatedToolUseContext,
-      queryTracking,
+    if (
+      orchestratorActive &&
+      updatedToolUseContext.options.tools !== effectiveTools
+    ) {
+      orchestratorBaseTools = withoutOrchestratorTools(
+        updatedToolUseContext.options.tools,
+      )
+    }
+
+    const toolUseContextWithQueryTracking = orchestratorActive
+      ? {
+          ...updatedToolUseContext,
+          options: {
+            ...updatedToolUseContext.options,
+            tools: orchestratorBaseTools,
+            orchestratorPhase: undefined,
+            orchestratorPlanFilePath: undefined,
+          },
+          queryTracking,
+        }
+      : {
+          ...updatedToolUseContext,
+          queryTracking,
+        }
+
+    let orchestratorTransitionNote: UserMessage | null = null
+    if (orchestratorActive && orchestratorConfig) {
+      const transition = evaluateOrchestratorTransition({
+        phase: orchestratorPhase,
+        nativePlanMode,
+        exitedPlanMode: updatedToolUseContext.getAppState().toolPermissionContext.mode !== 'plan',
+        handoffCount: orchestratorHandoffCount,
+        consecutiveErrors: orchestratorConsecutiveErrors,
+        activePlan: orchestratorActivePlan,
+        toolUseBlocks,
+        toolResults,
+        repetitionTriggered: Boolean(
+          (repetition.shouldWarn || repetition.shouldAbort) &&
+            !repetitionResetThisTurn,
+        ),
+      })
+      orchestratorPhase = transition.nextPhase
+      orchestratorHandoffCount = transition.nextHandoffCount
+      orchestratorConsecutiveErrors = transition.nextConsecutiveErrors
+      orchestratorActivePlan = transition.nextActivePlan
+      if (transition.transitionEvent) {
+        toolRepetitionTracker.reset()
+        setOrchestratorPhase(orchestratorPhase)
+        const plannerLabel = renderModelName(orchestratorConfig.planner.model)
+        const executorLabel = renderModelName(orchestratorConfig.executor.model)
+        const suffix = transition.reason ? ` (${transition.reason})` : ''
+        if (transition.transitionEvent === 'handoff') {
+          yield createSystemMessage(
+            `Orchestrator: handed off from ${plannerLabel} to ${executorLabel}${suffix}`,
+            'info',
+          )
+        } else if (transition.transitionEvent === 'escalate_explicit') {
+          yield createSystemMessage(
+            `Orchestrator: escalated from ${executorLabel} back to ${plannerLabel}${suffix}`,
+            'warning',
+          )
+        } else {
+          yield createSystemMessage(
+            `Orchestrator: auto-escalated from ${executorLabel} back to ${plannerLabel}${suffix}`,
+            'warning',
+          )
+          orchestratorTransitionNote = createUserMessage({
+            content:
+              `Orchestrator auto-escalated execution back to the Planner because: ${transition.reason}. ` +
+              `Review the recent tool errors/repetition above, revise the plan, and call handoff_to_executor when ready.`,
+            isMeta: true,
+          })
+        }
+      }
     }
 
     // Each time we have tool results and are about to recurse, that's a turn
@@ -1785,7 +2162,7 @@ async function* queryLoop(
           systemPrompt,
           userContext,
           systemContext,
-          toolUseContext,
+          toolUseContext: toolUseContextWithQueryTracking,
           forkContextMessages: [
             ...messagesForQuery,
             ...assistantMessages,
@@ -1806,8 +2183,11 @@ async function* queryLoop(
     }
 
     queryCheckpoint('query_recursive_call')
-    const repetitionWarning = repetition.shouldWarn && !repetitionResetThisTurn
-      ? createUserMessage({
+    const repetitionWarning =
+      !orchestratorTransitionNote &&
+      repetition.shouldWarn &&
+      !repetitionResetThisTurn
+        ? createUserMessage({
           content:
             `You have repeated the same tool-call pattern ${repetition.count} times in a row ` +
             `with identical input and output. This is almost certainly a loop. Do not repeat it — ` +
@@ -1821,6 +2201,7 @@ async function* queryLoop(
         ...assistantMessages,
         ...toolResults,
         ...(repetitionWarning ? [repetitionWarning] : []),
+        ...(orchestratorTransitionNote ? [orchestratorTransitionNote] : []),
       ],
       toolUseContext: toolUseContextWithQueryTracking,
       autoCompactTracking: tracking,
@@ -1834,4 +2215,9 @@ async function* queryLoop(
     }
     state = next
   } // while (true)
+  } finally {
+    if (orchestratorActive) {
+      setOrchestratorPhase(undefined)
+    }
+  }
 }

@@ -8,6 +8,16 @@ const sessionTranscriptModule = feature('KAIROS')
   : null
 
 import { APIUserAbortError } from '@anthropic-ai/sdk'
+import { resolveAllowedOrchestratorModel } from '../../utils/model/modelAllowlist.js'
+
+function resolveCompactModel(context: ToolUseContext): string {
+  const appState = context.getAppState()
+  return resolveAllowedOrchestratorModel(
+    context.options.mainLoopModel,
+    appState.orchestratorConfig,
+    appState.orchestratorPhase ?? 'planning',
+  )
+}
 import { markPostCompaction } from 'src/bootstrap/state.js'
 import { getInvokedSkillsForAgent } from '../../bootstrap/state.js'
 import type { QuerySource } from '../../constants/querySource.js'
@@ -568,7 +578,7 @@ export async function compactConversation(
     // announces the full set.
     for (const att of getDeferredToolsDeltaAttachment(
       context.options.tools,
-      context.options.mainLoopModel,
+      resolveCompactModel(context),
       [],
       { callSite: 'compact_full' },
     )) {
@@ -580,7 +590,7 @@ export async function compactConversation(
     for (const att of getMcpInstructionsDeltaAttachment(
       context.options.mcpClients,
       context.options.tools,
-      context.options.mainLoopModel,
+      resolveCompactModel(context),
       [],
     )) {
       postCompactFileAttachments.push(createAttachmentMessage(att))
@@ -592,7 +602,7 @@ export async function compactConversation(
     })
     // Execute SessionStart hooks after successful compaction
     const hookMessages = await processSessionStartHooks('compact', {
-      model: context.options.mainLoopModel,
+      model: resolveCompactModel(context),
     })
 
     // Create the compact boundary marker and summary messages before the
@@ -958,7 +968,7 @@ export async function partialCompactConversation(
     // is scanned, so anything already announced there is skipped.
     for (const att of getDeferredToolsDeltaAttachment(
       context.options.tools,
-      context.options.mainLoopModel,
+      resolveCompactModel(context),
       messagesToKeep,
       { callSite: 'compact_partial' },
     )) {
@@ -970,7 +980,7 @@ export async function partialCompactConversation(
     for (const att of getMcpInstructionsDeltaAttachment(
       context.options.mcpClients,
       context.options.tools,
-      context.options.mainLoopModel,
+      resolveCompactModel(context),
       messagesToKeep,
     )) {
       postCompactFileAttachments.push(createAttachmentMessage(att))
@@ -981,7 +991,7 @@ export async function partialCompactConversation(
       hookType: 'session_start',
     })
     const hookMessages = await processSessionStartHooks('compact', {
-      model: context.options.mainLoopModel,
+      model: resolveCompactModel(context),
     })
 
     const postCompactTokenCount = tokenCountFromLastAPIResponse([
@@ -1270,7 +1280,7 @@ async function streamCompactSummary({
       // Check if tool search is enabled using the main loop's tools list.
       // context.options.tools includes MCP tools merged via useMergedTools.
       const useToolSearch = await isToolSearchEnabled(
-        context.options.mainLoopModel,
+        resolveCompactModel(context),
         context.options.tools,
         async () => appState.toolPermissionContext,
         context.options.agentDefinitions.activeAgents,
@@ -1317,13 +1327,13 @@ async function streamCompactSummary({
             const appState = context.getAppState()
             return appState.toolPermissionContext
           },
-          model: context.options.mainLoopModel,
+          model: resolveCompactModel(context),
           toolChoice: undefined,
           isNonInteractiveSession: context.options.isNonInteractiveSession,
           hasAppendSystemPrompt: !!context.options.appendSystemPrompt,
           maxOutputTokensOverride: Math.min(
             COMPACT_MAX_OUTPUT_TOKENS,
-            getMaxOutputTokensForModel(context.options.mainLoopModel),
+            getMaxOutputTokensForModel(resolveCompactModel(context)),
           ),
           querySource: 'compact',
           agents: context.options.agentDefinitions.activeAgents,

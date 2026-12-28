@@ -31,10 +31,8 @@ import {
 import {
   getEmptyToolPermissionContext,
   type QueryChainTracking,
-  type Tool,
   type ToolPermissionContext,
   type Tools,
-  toolMatchesName,
 } from '../../Tool.js'
 import type { AgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
 import {
@@ -54,7 +52,6 @@ import {
   type CacheScope,
   logAPIPrefix,
   splitSysPromptPrefix,
-  toolToAPISchema,
 } from '../../utils/api.js'
 import { getOauthAccountInfo } from '../../utils/auth.js'
 import {
@@ -68,7 +65,11 @@ import {
   getModelMaxOutputTokens,
   getSonnet1mExpTreatmentEnabled,
 } from '../../utils/context.js'
-import { resolveAppliedEffort } from '../../utils/effort.js'
+import {
+  clampEffortToSupported,
+  convertEffortValueToLevel,
+  resolveAppliedEffort,
+} from '../../utils/effort.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
 import { computeFingerprintFromMessages } from '../../utils/fingerprint.js'
@@ -83,6 +84,9 @@ import {
   stripCallerFieldFromAssistantMessage,
   stripThinkingBlocks,
   stripThinkingBlocksFromAssistantMessage,
+  hasTrailingUnthoughtToolUse,
+  sanitizeToolIdsForAnthropic,
+  stripUnsignedThinkingBlocks,
   stripToolReferenceBlocksFromUserMessage,
 } from '../../utils/messages.js'
 import {
@@ -92,6 +96,12 @@ import {
   getSmallFastModel,
   isNonCustomOpusModel,
 } from '../../utils/model/model.js'
+import { getOrchestratorModelError } from '../../utils/model/modelAllowlist.js'
+import {
+  isOrchestratorModel,
+  normalizeOrchestratorConfig,
+} from '../../utils/orchestrator.js'
+import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 import {
   asSystemPrompt,
   type SystemPrompt,
@@ -168,7 +178,7 @@ import { CHROME_TOOL_SEARCH_INSTRUCTIONS } from 'src/utils/claudeInChrome/prompt
 import { getMaxThinkingTokensForModel } from 'src/utils/context.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
-import { type EffortValue, modelSupportsEffort } from 'src/utils/effort.js'
+import { type EffortLevel, type EffortValue, modelSupportsEffort } from 'src/utils/effort.js'
 import {
   isFastModeAvailable,
   isFastModeCooldown,
@@ -185,18 +195,10 @@ import {
   modelSupportsThinking,
   type ThinkingConfig,
 } from 'src/utils/thinking.js'
-import {
-  extractDiscoveredToolNames,
-  isDeferredToolsDeltaEnabled,
-  isToolSearchEnabled,
-} from 'src/utils/toolSearch.js'
+import { isDeferredToolsDeltaEnabled } from 'src/utils/toolSearch.js'
 import { API_MAX_MEDIA_PER_REQUEST } from '../../constants/apiLimits.js'
 import { ADVISOR_BETA_HEADER } from '../../constants/betas.js'
-import {
-  formatDeferredToolLine,
-  isDeferredTool,
-  TOOL_SEARCH_TOOL_NAME,
-} from '../../tools/ToolSearchTool/prompt.js'
+import { formatDeferredToolLine } from '../../tools/ToolSearchTool/prompt.js'
 import { count } from '../../utils/array.js'
 import { insertBlockAfterToolResults } from '../../utils/contentArray.js'
 import { validateBoundedIntEnvVar } from '../../utils/envValidation.js'
@@ -227,7 +229,7 @@ import {
   markToolsSentToAPIState,
   pinCacheEdits,
 } from '../compact/microCompact.js'
-import { getInitializationStatus } from '../lsp/manager.js'
+import { prepareToolsForRequest } from './prepareTools.js'
 import { isToolFromMcpServer } from '../mcp/utils.js'
 import { recordLLMObservation } from '../langfuse/index.js'
 import type { LangfuseSpan } from '../langfuse/index.js'
@@ -434,13 +436,16 @@ function should1hCacheTTL(querySource?: QuerySource): boolean {
   )*/
 }
 
-/**
- * Configure effort parameters for API request.
- *
- */
+// The wire format supports xhigh and task_budget ahead of the bundled SDK.
+// Keep these fields typed while building the request, including on retries.
+type RequestOutputConfig = Omit<BetaOutputConfig, 'effort'> & {
+  effort?: EffortLevel
+  task_budget?: TaskBudgetParam
+}
+
 function configureEffortParams(
   effortValue: EffortValue | undefined,
-  outputConfig: BetaOutputConfig,
+  outputConfig: RequestOutputConfig,
   extraBodyParams: Record<string, unknown>,
   betas: string[],
   model: string,
@@ -452,8 +457,7 @@ function configureEffortParams(
   if (effortValue === undefined) {
     betas.push(EFFORT_BETA_HEADER)
   } else if (typeof effortValue === 'string') {
-    // Send string effort level as is
-    outputConfig.effort = effortValue as "high" | "medium" | "low" | "max"
+    outputConfig.effort = effortValue
     betas.push(EFFORT_BETA_HEADER)
   } else if (process.env.USER_TYPE === 'ant') {
     // Numeric effort override - ant-only (uses anthropic_internal)
@@ -479,13 +483,14 @@ type TaskBudgetParam = {
 
 export function configureTaskBudgetParams(
   taskBudget: Options['taskBudget'],
-  outputConfig: BetaOutputConfig & { task_budget?: TaskBudgetParam },
+  outputConfig: RequestOutputConfig,
   betas: string[],
+  model?: string,
 ): void {
   if (
     !taskBudget ||
     'task_budget' in outputConfig ||
-    !shouldIncludeFirstPartyOnlyBetas()
+    !shouldIncludeFirstPartyOnlyBetas(model)
   ) {
     return
   }
@@ -718,6 +723,7 @@ export type Options = {
   skipCacheWrite?: boolean
   temperatureOverride?: number
   effortValue?: EffortValue
+  skipEffortEnvOverride?: boolean
   mcpTools: Tools
   hasPendingMcpServers?: boolean
   queryTracking?: QueryChainTracking
@@ -807,19 +813,6 @@ export async function* queryModelWithStreaming({
       options,
     )
   })
-}
-
-/**
- * Determines if an LSP tool should be deferred (tool appears with defer_loading: true)
- * because LSP initialization is not yet complete.
- */
-function shouldDeferLspTool(tool: Tool): boolean {
-  if (!('isLsp' in tool) || !tool.isLsp) {
-    return false
-  }
-  const status = getInitializationStatus()
-  // Defer when pending or not started
-  return status.status === 'pending' || status.status === 'not-started'
 }
 
 /**
@@ -1055,6 +1048,20 @@ async function* queryModel(
   StreamEvent | AssistantMessage | SystemAPIErrorMessage,
   void
 > {
+  if (isOrchestratorModel(options.model)) {
+    const config = normalizeOrchestratorConfig(
+      getSettings_DEPRECATED()?.orchestrator,
+    )
+    const error = getOrchestratorModelError(config)
+    if (error) {
+      yield createAssistantAPIErrorMessage({
+        content: error,
+        error: 'invalid_request',
+      })
+      return
+    }
+    options = { ...options, model: config.planner.model }
+  }
   // Check cheap conditions first — the off-switch await blocks on GrowthBook
   // init (~10ms). For non-Opus models (haiku, sonnet) this skips the await
   // entirely. Subscribers don't hit this path at all.
@@ -1145,61 +1152,14 @@ async function* queryModel(
     }
   }
 
-  // Check if tool search is enabled (checks mode, model support, and threshold for auto mode)
-  // This is async because it may need to calculate MCP tool description sizes for TstAuto mode
-  let useToolSearch = await isToolSearchEnabled(
-    options.model,
-    tools,
-    options.getToolPermissionContext,
-    options.agents,
-    'query',
-  )
-
-  // Precompute once — isDeferredTool does 2 GrowthBook lookups per call
-  const deferredToolNames = new Set<string>()
-  if (useToolSearch) {
-    for (const t of tools) {
-      if (isDeferredTool(t)) deferredToolNames.add(t.name)
-    }
-  }
-
-  // Even if tool search mode is enabled, skip if there are no deferred tools
-  // AND no MCP servers are still connecting. When servers are pending, keep
-  // ToolSearch available so the model can discover tools after they connect.
-  if (
-    useToolSearch &&
-    deferredToolNames.size === 0 &&
-    !options.hasPendingMcpServers
-  ) {
-    logForDebugging(
-      'Tool search disabled: no deferred tools available to search',
-    )
-    useToolSearch = false
-  }
-
-  // Filter out ToolSearchTool if tool search is not enabled for this model
-  // ToolSearchTool returns tool_reference blocks which unsupported models can't handle
-  let filteredTools: Tools
-
-  if (useToolSearch) {
-    // Dynamic tool loading: Only include deferred tools that have been discovered
-    // via tool_reference blocks in the message history. This eliminates the need
-    // to predeclare all deferred tools upfront and removes limits on tool quantity.
-    const discoveredToolNames = extractDiscoveredToolNames(messages)
-
-    filteredTools = tools.filter(tool => {
-      // Always include non-deferred tools
-      if (!deferredToolNames.has(tool.name)) return true
-      // Always include ToolSearchTool (so it can discover more tools)
-      if (toolMatchesName(tool, TOOL_SEARCH_TOOL_NAME)) return true
-      // Only include deferred tools that have been discovered
-      return discoveredToolNames.has(tool.name)
-    })
-  } else {
-    filteredTools = tools.filter(
-      t => !toolMatchesName(t, TOOL_SEARCH_TOOL_NAME),
-    )
-  }
+  const preparedTools = await prepareToolsForRequest(messages, tools, options)
+  const {
+    useToolSearch,
+    deferredToolNames,
+    filteredTools,
+    toolSchemas,
+    willDefer,
+  } = preparedTools
 
   // Add tool search beta header if enabled - required for defer_loading to be accepted
   // Header differs by provider: 1P/Foundry use advanced-tool-use, Vertex/Bedrock use tool-search-tool
@@ -1239,9 +1199,7 @@ async function* queryModel(
     )
   }
 
-  const useGlobalCacheFeature = shouldUseGlobalCacheScope()
-  const willDefer = (t: Tool) =>
-    useToolSearch && (deferredToolNames.has(t.name) || shouldDeferLspTool(t))
+  const useGlobalCacheFeature = shouldUseGlobalCacheScope(options.model)
   // MCP tools are per-user → dynamic tool section → can't globally cache.
   // Only gate when an MCP tool will actually render (not defer_loading).
   const needsToolBasedCacheMarker =
@@ -1262,23 +1220,6 @@ async function* queryModel(
       ? 'none'
       : 'system_prompt'
     : 'none'
-
-  // Build tool schemas, adding defer_loading for MCP tools when tool search is enabled
-  // Note: We pass the full `tools` list (not filteredTools) to toolToAPISchema so that
-  // ToolSearchTool's prompt can list ALL available MCP tools. The filtering only affects
-  // which tools are actually sent to the API, not what the model sees in tool descriptions.
-  const toolSchemas = await Promise.all(
-    filteredTools.map(tool =>
-      toolToAPISchema(tool, {
-        getToolPermissionContext: options.getToolPermissionContext,
-        tools,
-        agents: options.agents,
-        allowedAgentTypes: options.allowedAgentTypes,
-        model: options.model,
-        deferLoading: willDefer(tool),
-      }),
-    ),
-  )
 
   if (useToolSearch) {
     const includedDeferredTools = count(filteredTools, t =>
@@ -1367,7 +1308,15 @@ async function* queryModel(
     if (apiProvider === 'openai') {
       //logError(`${options.model} running at openai logic...`)
       const { queryModelOpenAI } = await import('./openai/index.js')
-      yield* queryModelOpenAI(messagesForAPI, systemPrompt, filteredTools, signal, options, thinkingConfig)
+      yield* queryModelOpenAI(
+        messagesForAPI,
+        systemPrompt,
+        tools,
+        signal,
+        options,
+        thinkingConfig,
+        preparedTools,
+      )
       return
     }
     if (apiProvider === 'gemini') {
@@ -1392,6 +1341,10 @@ async function* queryModel(
 
   // For 'firstParty' (including custom anthropic models), continue with Anthropic SDK
   // The getAnthropicClient() call will use custom baseUrl from modelProviders config
+  // Drop unsigned thinking blocks left over from OpenAI-compatible turns (e.g.
+  // Orchestrator handoffs) so Anthropic doesn't reject them with 400.
+  messagesForAPI = stripUnsignedThinkingBlocks(messagesForAPI)
+  messagesForAPI = sanitizeToolIdsForAnthropic(messagesForAPI)
 
   // Instrumentation: Track message count after normalization
   logEvent('tengu_api_after_normalize', {
@@ -1495,7 +1448,7 @@ async function* queryModel(
     if (
       !afkHeaderLatched &&
       isAgenticQuery &&
-      shouldIncludeFirstPartyOnlyBetas() &&
+      shouldIncludeFirstPartyOnlyBetas(options.model) &&
       (autoModeStateModule?.isAutoModeActive() ?? false)
     ) {
       afkHeaderLatched = true
@@ -1522,7 +1475,14 @@ async function* queryModel(
     }
   }
 
-  const effort = resolveAppliedEffort(options.model, options.effortValue)
+  const effort = options.skipEffortEnvOverride
+    ? options.effortValue !== undefined
+      ? clampEffortToSupported(
+          options.model,
+          convertEffortValueToLevel(options.effortValue),
+        )
+      : undefined
+    : resolveAppliedEffort(options.model, options.effortValue)
 
   if (feature('PROMPT_CACHE_BREAK_DETECTION')) {
     // Exclude defer_loading tools from the hash -- the API strips them from the
@@ -1623,8 +1583,8 @@ async function* queryModel(
         : []
     const extraBodyParams = getExtraBodyParams(bedrockBetas)
 
-    const outputConfig: BetaOutputConfig = {
-      ...((extraBodyParams.output_config as BetaOutputConfig) ?? {}),
+    const outputConfig: RequestOutputConfig = {
+      ...((extraBodyParams.output_config as RequestOutputConfig) ?? {}),
     }
 
     configureEffortParams(
@@ -1637,8 +1597,9 @@ async function* queryModel(
 
     configureTaskBudgetParams(
       options.taskBudget,
-      outputConfig as BetaOutputConfig & { task_budget?: TaskBudgetParam },
+      outputConfig,
       betasParams,
+      options.model,
     )
 
     // Merge outputFormat into extraBodyParams.output_config alongside effort
@@ -1662,7 +1623,8 @@ async function* queryModel(
 
     const hasThinking =
       thinkingConfig.type !== 'disabled' &&
-      !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING)
+      !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_THINKING) &&
+      !hasTrailingUnthoughtToolUse(messagesForAPI)
     let thinking: BetaMessageStreamParams['thinking'] | undefined = undefined
 
     // IMPORTANT: Do not change the adaptive-vs-budget thinking selection below
@@ -1728,7 +1690,7 @@ async function* queryModel(
     if (feature('TRANSCRIPT_CLASSIFIER')) {
       if (
         afkHeaderLatched &&
-        shouldIncludeFirstPartyOnlyBetas() &&
+        shouldIncludeFirstPartyOnlyBetas(options.model) &&
         isAgenticQuery &&
         !betasParams.includes(AFK_MODE_BETA_HEADER)
       ) {
@@ -1795,7 +1757,7 @@ async function* queryModel(
         }),
       ...extraBodyParams,
       ...(Object.keys(outputConfig).length > 0 && {
-        output_config: outputConfig,
+        output_config: outputConfig as BetaOutputConfig,
       }),
       ...(speed !== undefined && { speed }),
     }

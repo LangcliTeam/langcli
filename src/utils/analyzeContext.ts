@@ -8,6 +8,8 @@ import { microcompactMessages } from 'src/services/compact/microCompact.js'
 import { getSdkBetas } from '../bootstrap/state.js'
 import { getCommandName } from '../commands.js'
 import { getSystemContext } from '../context.js'
+import { resolveConcreteModelForOrchestrator } from './orchestrator.js'
+import { getSettings_DEPRECATED } from './settings/settings.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import {
   AUTOCOMPACT_BUFFER_TOKENS,
@@ -934,11 +936,15 @@ export async function analyzeContextUsage(
     permissionMode: (await getToolPermissionContext()).mode,
     mainLoopModel: model,
   })
+  const concreteRuntimeModel = resolveConcreteModelForOrchestrator(
+    runtimeModel,
+    getSettings_DEPRECATED()?.orchestrator,
+  )
   // Get context window size
   const contextWindow = getContextWindowForModel(runtimeModel, getSdkBetas())
 
   // Build the effective system prompt using the shared utility
-  const defaultSystemPrompt = await getSystemPrompt(tools, runtimeModel)
+  const defaultSystemPrompt = await getSystemPrompt(tools, concreteRuntimeModel)
   const effectiveSystemPrompt = buildEffectiveSystemPrompt({
     mainThreadAgentDefinition,
     toolUseContext: toolUseContext ?? {
@@ -970,7 +976,7 @@ export async function analyzeContextUsage(
       tools,
       getToolPermissionContext,
       agentDefinitions,
-      runtimeModel,
+      concreteRuntimeModel,
       messages,
     ),
     countMcpToolTokens(
