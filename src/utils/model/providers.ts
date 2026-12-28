@@ -25,15 +25,22 @@ function getCustomModelProvider(model?: string): { provider: APIProvider; useAnt
   const modelProviders = settings.modelProviders as ModelProviders | undefined
   if (!modelProviders) return undefined
 
-  const customId = getCustomModelId(model)
-  for (const [providerKey, models] of Object.entries(modelProviders)) {
-    if (models.some(m => m.id === customId)) {
-      // For anthropic custom models, we still use Anthropic SDK (firstParty code path)
-      // but with custom baseUrl from the model config
-      if (providerKey === 'anthropic') {
-        return { provider: 'firstParty', useAnthropicClient: true }
+  const rawId = model.slice(7)
+  if (!rawId) return undefined
+  const strippedId = getCustomModelId(model)
+  const candidateIds =
+    strippedId && strippedId !== rawId ? [rawId, strippedId] : [rawId]
+
+  for (const candidateId of candidateIds) {
+    for (const [providerKey, models] of Object.entries(modelProviders)) {
+      if (models.some(m => m.id === candidateId)) {
+        // For anthropic custom models, we still use Anthropic SDK (firstParty code path)
+        // but with custom baseUrl from the model config
+        if (providerKey === 'anthropic') {
+          return { provider: 'firstParty', useAnthropicClient: true }
+        }
+        return { provider: providerKey as APIProvider, useAnthropicClient: false }
       }
-      return { provider: providerKey as APIProvider, useAnthropicClient: false }
     }
   }
   return undefined

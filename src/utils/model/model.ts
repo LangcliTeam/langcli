@@ -428,13 +428,18 @@ export function getCustomModelConfig(
   const modelProviders = settings.modelProviders as ModelProviders | undefined
   if (!modelProviders) return undefined
 
-  const actualModelId = getCustomModelId(modelId)
-  if (!actualModelId) return undefined
+  const rawId = modelId.slice(7)
+  if (!rawId) return undefined
+  const strippedId = getCustomModelId(modelId)
+  const candidateIds =
+    strippedId && strippedId !== rawId ? [rawId, strippedId] : [rawId]
 
-  for (const [_provider, models] of Object.entries(modelProviders)) {
-    const found = models.find(m => m.id === actualModelId)
-    if (found) {
-      return found
+  for (const candidateId of candidateIds) {
+    for (const [_provider, models] of Object.entries(modelProviders)) {
+      const found = models.find(m => m.id === candidateId)
+      if (found) {
+        return found
+      }
     }
   }
   return undefined

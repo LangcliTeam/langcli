@@ -1,4 +1,5 @@
-import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
+import * as settingsModule from "../../settings/settings.js";
 import { getAPIProvider, isFirstPartyAnthropicBaseUrl } from "../providers";
 import {
   DEEPSEEK_V4_FLASH_CONFIG,
@@ -155,5 +156,94 @@ describe("isFirstPartyAnthropicBaseUrl", () => {
   test("returns false for subdomain attack", () => {
     process.env.ANTHROPIC_BASE_URL = "https://evil-api.anthropic.com";
     expect(isFirstPartyAnthropicBaseUrl()).toBe(false);
+  });
+});
+
+describe("getAPIProvider custom models with context suffix", () => {
+  let settingsSpy: ReturnType<typeof spyOn> | undefined;
+
+  afterEach(() => {
+    settingsSpy?.mockRestore();
+    settingsSpy = undefined;
+  });
+
+  test("routes custom models whose configured id includes [1m] to their provider", () => {
+    settingsSpy = spyOn(settingsModule, "getInitialSettings").mockReturnValue({
+      modelProviders: {
+        openai: [
+          {
+            id: "deepseek-v4.1-flash[1m]",
+            name: "deepseek-v4.1-flash[1m] (opencode)",
+            envKey: "OPENCODE_API_KEY",
+            baseUrl: "https://opencode.ai/zen/go/v1",
+          },
+        ],
+      },
+    });
+
+    expect(getAPIProvider("custom:deepseek-v4.1-flash[1m]")).toBe("openai");
+    expect(getAPIProvider("custom:deepseek-v4.1-flash")).toBe("firstParty");
+  });
+
+  test("falls back to the stripped base id when the configured entry omits [1m]/[2m]", () => {
+    settingsSpy = spyOn(settingsModule, "getInitialSettings").mockReturnValue({
+      modelProviders: {
+        openai: [
+          {
+            id: "deepseek-v4.1-flash",
+            name: "deepseek-v4.1-flash (opencode)",
+            envKey: "OPENCODE_API_KEY",
+            baseUrl: "https://opencode.ai/zen/go/v1",
+          },
+        ],
+      },
+    });
+
+    expect(getAPIProvider("custom:deepseek-v4.1-flash[1m]")).toBe("openai");
+    expect(getAPIProvider("custom:deepseek-v4.1-flash[2m]")).toBe("openai");
+  });
+
+  test("prefers an exact tagged match over a stripped base id across providers", () => {
+    settingsSpy = spyOn(settingsModule, "getInitialSettings").mockReturnValue({
+      modelProviders: {
+        anthropic: [
+          {
+            id: "deepseek-v4.1-flash",
+            name: "base (anthropic)",
+            envKey: "ANTHROPIC_KEY",
+            baseUrl: "https://anthropic.example",
+          },
+        ],
+        openai: [
+          {
+            id: "deepseek-v4.1-flash[1m]",
+            name: "tagged (openai)",
+            envKey: "OPENCODE_API_KEY",
+            baseUrl: "https://opencode.ai/zen/go/v1",
+          },
+        ],
+      },
+    });
+
+    expect(getAPIProvider("custom:deepseek-v4.1-flash[1m]")).toBe("openai");
+    expect(getAPIProvider("custom:deepseek-v4.1-flash")).toBe("firstParty");
+  });
+
+  test("ignores empty custom id and suffix-only id", () => {
+    settingsSpy = spyOn(settingsModule, "getInitialSettings").mockReturnValue({
+      modelProviders: {
+        openai: [
+          {
+            id: "",
+            name: "empty",
+            envKey: "OPENCODE_API_KEY",
+            baseUrl: "https://opencode.ai/zen/go/v1",
+          },
+        ],
+      },
+    });
+
+    expect(getAPIProvider("custom:")).toBe("firstParty");
+    expect(getAPIProvider("custom:[1m]")).toBe("firstParty");
   });
 });

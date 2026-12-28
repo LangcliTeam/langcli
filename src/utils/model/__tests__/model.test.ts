@@ -1,5 +1,10 @@
-import { describe, expect, test } from "bun:test";
-import { firstPartyNameToCanonical, parseUserSpecifiedModel } from "../model";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as settingsModule from "../../settings/settings.js";
+import {
+  firstPartyNameToCanonical,
+  getCustomModelConfig,
+  parseUserSpecifiedModel,
+} from "../model";
 
 describe("firstPartyNameToCanonical", () => {
   test("maps opus-4-6 full name to canonical", () => {
@@ -102,5 +107,100 @@ describe("parseUserSpecifiedModel family aliases", () => {
     expect(parseUserSpecifiedModel("DeepSeek")).toBe("deepseek-flash");
     expect(parseUserSpecifiedModel("moonshot[1m]")).toBe("kimi-k3.1-pro[1m]");
     expect(parseUserSpecifiedModel("MINIMAX[1m]")).toBe("minimax-m3[1m]");
+  });
+});
+
+describe("getCustomModelConfig", () => {
+  let settingsSpy: ReturnType<typeof spyOn> | undefined;
+
+  afterEach(() => {
+    settingsSpy?.mockRestore();
+    settingsSpy = undefined;
+  });
+
+  test("matches configured ids that include a [1m] suffix", () => {
+    const taggedEntry = {
+      id: "deepseek-v4.1-flash[1m]",
+      name: "deepseek-v4.1-flash[1m] (opencode)",
+      envKey: "OPENCODE_API_KEY",
+      baseUrl: "https://opencode.ai/zen/go/v1",
+    };
+    settingsSpy = spyOn(settingsModule, "getSettings_DEPRECATED").mockReturnValue({
+      modelProviders: {
+        openai: [taggedEntry],
+      },
+    });
+
+    expect(getCustomModelConfig("custom:deepseek-v4.1-flash[1m]")).toEqual(
+      taggedEntry
+    );
+    expect(getCustomModelConfig("custom:deepseek-v4.1-flash")).toBeUndefined();
+  });
+
+  test("falls back to the stripped base id when the entry omits the context suffix", () => {
+    const baseEntry = {
+      id: "deepseek-v4.1-flash",
+      name: "deepseek-v4.1-flash (opencode)",
+      envKey: "OPENCODE_API_KEY",
+      baseUrl: "https://opencode.ai/zen/go/v1",
+    };
+    settingsSpy = spyOn(settingsModule, "getSettings_DEPRECATED").mockReturnValue({
+      modelProviders: {
+        openai: [baseEntry],
+      },
+    });
+
+    expect(getCustomModelConfig("custom:deepseek-v4.1-flash[1m]")).toEqual(
+      baseEntry
+    );
+    expect(getCustomModelConfig("custom:deepseek-v4.1-flash[2m]")).toEqual(
+      baseEntry
+    );
+  });
+
+  test("prefers an exact tagged match over a stripped base id across providers", () => {
+    const baseEntry = {
+      id: "deepseek-v4.1-flash",
+      name: "base (anthropic)",
+      envKey: "ANTHROPIC_KEY",
+      baseUrl: "https://anthropic.example",
+    };
+    const taggedEntry = {
+      id: "deepseek-v4.1-flash[1m]",
+      name: "tagged (openai)",
+      envKey: "OPENCODE_API_KEY",
+      baseUrl: "https://opencode.ai/zen/go/v1",
+    };
+    settingsSpy = spyOn(settingsModule, "getSettings_DEPRECATED").mockReturnValue({
+      modelProviders: {
+        anthropic: [baseEntry],
+        openai: [taggedEntry],
+      },
+    });
+
+    expect(getCustomModelConfig("custom:deepseek-v4.1-flash[1m]")).toEqual(
+      taggedEntry
+    );
+    expect(getCustomModelConfig("custom:deepseek-v4.1-flash")).toEqual(
+      baseEntry
+    );
+  });
+
+  test("returns undefined for empty custom id or suffix-only id", () => {
+    settingsSpy = spyOn(settingsModule, "getSettings_DEPRECATED").mockReturnValue({
+      modelProviders: {
+        openai: [
+          {
+            id: "",
+            name: "empty",
+            envKey: "OPENCODE_API_KEY",
+            baseUrl: "https://opencode.ai/zen/go/v1",
+          },
+        ],
+      },
+    });
+
+    expect(getCustomModelConfig("custom:")).toBeUndefined();
+    expect(getCustomModelConfig("custom:[1m]")).toBeUndefined();
   });
 });
