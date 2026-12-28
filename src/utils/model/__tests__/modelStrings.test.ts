@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import { resetModelStringsForTestingOnly } from 'src/bootstrap/state.js'
 import * as settingsModule from '../../settings/settings.js'
-import { getModelMaxOutputTokens } from '../../context.js'
+import { getModelMaxOutputTokens, has1mContext } from '../../context.js'
 import { ALL_MODEL_CONFIGS, isBuiltInOpenAIModel } from '../configs.js'
 import {
   normalizeModelStringForAPI,
   parseUserSpecifiedModel,
 } from '../model.js'
 import { getModelStrings } from '../modelStrings.js'
-import { getAPIProvider } from '../providers.js'
+import { getAPIProvider, getRequestModelId } from '../providers.js'
 
 describe('getModelStrings', () => {
   let getInitialSettingsSpy: ReturnType<typeof spyOn>
@@ -52,5 +52,28 @@ describe('getModelStrings', () => {
   test('window tags preserve Anthropic and custom model routing', () => {
     expect(getAPIProvider('claude-opus-5-5[1M]')).toBe('firstParty')
     expect(isBuiltInOpenAIModel('custom:deepseek-flash[1m]')).toBe(false)
+  })
+
+  test('disabling 1M only affects window eligibility, including mixed-case aliases', () => {
+    const saved = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+    try {
+      process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
+      for (const alias of ['DeepSeek', 'MoonShot', 'MiniMax']) {
+        const plain = parseUserSpecifiedModel(alias)
+        for (const tag of ['[1M]', '[2m]']) {
+          const model = parseUserSpecifiedModel(` ${alias}${tag} `)
+          expect(model).toBe(plain + tag.toLowerCase())
+          expect(getAPIProvider(model)).toBe('openai')
+          expect(getRequestModelId(model)).toBe(getRequestModelId(plain))
+          expect(has1mContext(model)).toBe(false)
+        }
+      }
+      expect(parseUserSpecifiedModel('custom:MyModel[1M]')).toBe(
+        'custom:MyModel[1m]',
+      )
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+      else process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = saved
+    }
   })
 })

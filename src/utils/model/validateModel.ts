@@ -1,7 +1,8 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { isOrchestratorModel } from '../orchestrator.js'
-import { MODEL_ALIASES } from './aliases.js'
-import { isModelAllowed } from './modelAllowlist.js'
+import { isModelAlias } from './aliases.js'
+import { stripModelContextSuffix } from './configs.js'
+import { getInvalidModelTargetError, isModelAllowed } from './modelAllowlist.js'
 import { getAPIProvider } from './providers.js'
 import { sideQuery } from '../sideQuery.js'
 import {
@@ -27,6 +28,8 @@ export async function validateModel(
   if (!normalizedModel) {
     return { valid: false, error: 'Model name cannot be empty' }
   }
+  const error = getInvalidModelTargetError(normalizedModel)
+  if (error) return { valid: false, error }
 
   // Check against availableModels allowlist before any API call
   if (!isModelAllowed(normalizedModel)) {
@@ -40,7 +43,7 @@ export async function validateModel(
   const lowerModel = normalizedModel.toLowerCase()
   if (
     isOrchestratorModel(lowerModel) ||
-    (MODEL_ALIASES as readonly string[]).includes(lowerModel)
+    isModelAlias(stripModelContextSuffix(lowerModel).trim())
   ) {
     return { valid: true }
   }

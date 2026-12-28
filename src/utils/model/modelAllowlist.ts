@@ -13,6 +13,31 @@ import { normalizeModelStringForAPI, parseUserSpecifiedModel } from './model.js'
 import { resolveOverriddenModel } from './modelStrings.js'
 import { getRequestModelId } from './providers.js'
 
+// Resolve built-in aliases before provider routing, including mixed case and
+// window tags. Preserve case and the custom: namespace on all other IDs.
+function resolveRequestAlias(model: string): string {
+  const base = stripModelContextSuffix(model.trim()).trim().toLowerCase()
+  return isModelAlias(base) ? parseUserSpecifiedModel(model) : model
+}
+
+/** Orchestrator is selected before routing. It cannot carry a window tag
+ * or be selected by an override that would send its name to a provider. */
+export function getInvalidModelTargetError(model: string): string | undefined {
+  if (isOrchestratorModel(model)) return
+  const resolved = resolveRequestAlias(model)
+  const id = normalizeModelStringForAPI(resolved)
+  if (!model.startsWith('custom:') && isOrchestratorModel(id)) {
+    return 'Orchestrator does not accept a context suffix. Use "orchestrator" and configure its models in /model.'
+  }
+  const target = getRequestModelId(resolved)
+  if (
+    target !== id &&
+    isOrchestratorModel(normalizeModelStringForAPI(target))
+  ) {
+    return 'A provider model override must name a concrete model. Select "orchestrator" in /model instead.'
+  }
+}
+
 /**
  * Check if a model belongs to a given family by checking if its name
  * (or resolved name) contains the family identifier.
@@ -119,10 +144,7 @@ export function getBlockedModelTarget(
   ) {
     return model
   }
-  // Resolve aliases before provider routing, including mixed case and tags.
-  // Preserve case and the custom: namespace on all other model IDs.
-  const alias = base.toLowerCase()
-  const resolved = isModelAlias(alias) ? parseUserSpecifiedModel(alias) : model
+  const resolved = resolveRequestAlias(model)
   const target = getRequestModelId(resolved)
   if (
     target !== normalizeModelStringForAPI(resolved) &&
@@ -138,8 +160,10 @@ export function getOrchestratorModelError(
   config: OrchestratorConfig,
   availableModels = getSettings_DEPRECATED()?.availableModels,
 ): string | undefined {
-  if (!availableModels) return
   for (const role of ['planner', 'executor'] as const) {
+    const error = getInvalidModelTargetError(config[role].model)
+    if (error) return error
+    if (!availableModels) continue
     const blocked = getBlockedModelTarget(config[role].model, availableModels)
     if (blocked !== undefined) {
       return `Orchestrator ${role} model "${blocked}" is not allowed by availableModels. Choose an allowed pair in /model or update your orchestrator settings.`
@@ -153,7 +177,11 @@ export function resolveAllowedOrchestratorModel(
   config: SettingsJson['orchestrator'],
   phase: OrchestratorPhase = 'planning',
 ): string {
-  if (!isOrchestratorModel(model)) return model
+  if (!isOrchestratorModel(model)) {
+    const error = getInvalidModelTargetError(model)
+    if (error) throw new Error(error)
+    return model
+  }
   const pair = normalizeOrchestratorConfig(config)
   const error = getOrchestratorModelError(pair)
   if (error) throw new Error(error)

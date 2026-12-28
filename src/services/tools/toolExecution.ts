@@ -38,6 +38,7 @@ import {
 import type { BashToolInput } from '../../tools/BashTool/BashTool.js'
 import { startSpeculativeClassifierCheck } from '../../tools/BashTool/bashPermissions.js'
 import { BASH_TOOL_NAME } from '../../tools/BashTool/toolName.js'
+import { ENTER_PLAN_MODE_TOOL_NAME } from '../../tools/EnterPlanModeTool/constants.js'
 import { FILE_EDIT_TOOL_NAME } from '../../tools/FileEditTool/constants.js'
 import { FILE_READ_TOOL_NAME } from '../../tools/FileReadTool/prompt.js'
 import { FILE_WRITE_TOOL_NAME } from '../../tools/FileWriteTool/prompt.js'
@@ -79,6 +80,7 @@ import {
 } from '../../utils/messages.js'
 import {
   isPlannerToolCallAllowed,
+  ORCHESTRATOR_ESCALATE_TOOL_NAME,
   PLANNER_READ_ONLY_MESSAGE,
 } from '../../utils/orchestratorTools.js'
 import type {
@@ -338,6 +340,39 @@ function getMcpServerBaseUrlFromToolName(
   return getLoggingSafeMcpBaseUrl(serverConnection.config)
 }
 
+/** Both schedulers must serialize entry to native plan mode in an Executor
+ * batch. It changes permissions, even though it performs no file writes. */
+export function isToolCallConcurrencySafe(
+  tool: Tool | undefined,
+  input: unknown,
+  context: ToolUseContext,
+): boolean {
+  if (!tool) return false
+  if (
+    !context.agentId &&
+    context.options.orchestratorPhase === 'executing' &&
+    tool.name === ENTER_PLAN_MODE_TOOL_NAME
+  )
+    return false
+  try {
+    const parsed = tool.inputSchema.safeParse(input)
+    return parsed.success && Boolean(tool.isConcurrencySafe(parsed.data))
+  } catch {
+    // A classifier can throw on malformed input, e.g. shell quoting.
+    return false
+  }
+}
+
+export function isOrchestratorBatchPaused(context: ToolUseContext): boolean {
+  // A child can inherit its parent's role while using its own plan mode.
+  if (context.agentId) return false
+  return (
+    context.options.orchestratorEscalation === 'pending' ||
+    (context.options.orchestratorPhase === 'executing' &&
+      context.getAppState().toolPermissionContext.mode === 'plan')
+  )
+}
+
 export async function* runToolUse(
   toolUse: ToolUseBlock,
   assistantMessage: AssistantMessage,
@@ -345,6 +380,35 @@ export async function* runToolUse(
   toolUseContext: ToolUseContext,
 ): AsyncGenerator<MessageUpdateLazy, void> {
   const toolName = toolUse.name
+  // Both executors apply a successful escalation's context modifier before
+  // starting the next call. Pair every skipped ID without running hooks or
+  // requesting permission for work that can no longer proceed.
+  const paused = isOrchestratorBatchPaused(toolUseContext)
+  if (
+    paused ||
+    (toolUseContext.options.orchestratorEscalation === 'exhausted' &&
+      (toolName === ENTER_PLAN_MODE_TOOL_NAME ||
+        toolName === ORCHESTRATOR_ESCALATE_TOOL_NAME))
+  ) {
+    const reason = paused
+      ? 'Skipped because execution has paused for escalation to the Planner.'
+      : 'Handoff budget reached. The Executor cannot return to the Planner.'
+    yield {
+      message: createUserMessage({
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: toolUse.id,
+            content: `<tool_use_error>${reason}</tool_use_error>`,
+            is_error: true,
+          },
+        ],
+        toolUseResult: reason,
+        sourceToolAssistantUUID: assistantMessage.uuid,
+      }),
+    }
+    return
+  }
   // First try to find in the available tools (what the model sees)
   let tool = findToolByName(toolUseContext.options.tools, toolName)
 

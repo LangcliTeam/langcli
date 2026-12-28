@@ -132,6 +132,7 @@ async function runQueryModel(
   envOverrides: Record<string, string | undefined> = {},
   tools: { name: string; isMcp?: boolean }[] = [],
   hasPendingMcpServers = false,
+  effortOptions: { effortValue?: string; skipEffortEnvOverride?: boolean } = {},
 ) {
   // Wire events into the mocked stream adapter
   _nextEvents = events
@@ -152,6 +153,7 @@ async function runQueryModel(
 
     const minimalOptions: any = {
       model: 'test-model',
+      ...effortOptions,
       hasPendingMcpServers,
       agents: [],
       querySource: 'main_loop',
@@ -209,7 +211,7 @@ afterEach(() => {
 })
 
 mock.module('@ant/model-provider', () => ({
-  resolveOpenAIModel: (m: string) => m,
+  resolveOpenAIModel: (m: string) => process.env.OPENAI_MODEL ?? m,
   adaptOpenAIStreamToAnthropic: (_stream: any, _model: string) =>
     eventStream(_nextEvents),
   anthropicMessagesToOpenAI: (messages: any[]) =>
@@ -260,11 +262,16 @@ mock.module('../../../../utils/model/model.js', () => ({
   getCustomModelId: (model: string) => model,
 }))
 
+// Give only the override a restricted effort range. Both the support check
+// and the normal / per-role resolution paths must use the actual request ID.
+function mockEffort(model: string, level: string) {
+  return model === 'effort-target' ? 'high' : level
+}
 mock.module('../../../../utils/effort.js', () => ({
-  modelSupportsEffort: () => false,
-  clampEffortToSupported: (_model: string, level: string) => level,
+  modelSupportsEffort: (model: string) => model === 'effort-target',
+  clampEffortToSupported: mockEffort,
   convertEffortValueToLevel: (level: string) => level,
-  resolveAppliedEffort: () => undefined,
+  resolveAppliedEffort: mockEffort,
 }))
 
 mock.module('../client.js', () => ({
@@ -610,6 +617,28 @@ describe('queryModelOpenAI — stream_events forwarded', () => {
     expect(eventTypes).toContain('message_delta')
     expect(eventTypes).toContain('message_stop')
   })
+})
+
+describe('queryModelOpenAI — model override', () => {
+  for (const skipEffortEnvOverride of [true, false]) {
+    test(`uses the target's effort capabilities (per-role: ${skipEffortEnvOverride})`, async () => {
+      await runQueryModel(
+        [
+          makeMessageStart(),
+          makeMessageDelta('end_turn', 1),
+          makeMessageStop(),
+        ],
+        { OPENAI_MODEL: 'effort-target' },
+        [],
+        false,
+        { effortValue: 'xhigh', skipEffortEnvOverride },
+      )
+      expect(_lastCreateArgs).toMatchObject({
+        model: 'effort-target',
+        reasoning_effort: 'high',
+      })
+    })
+  }
 })
 
 describe('queryModelOpenAI — max_tokens forwarded to request', () => {

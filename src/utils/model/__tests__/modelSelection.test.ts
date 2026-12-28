@@ -70,6 +70,15 @@ afterEach(() => {
 })
 
 describe('Orchestrator model selection', () => {
+  test('cannot persist an Orchestrator selection with a context suffix', () => {
+    for (const model of ['orchestrator[1m]', ' Orchestrator[2M] ']) {
+      expect(saveModelSelection(model, active)).toMatchObject({
+        error: expect.stringContaining('context suffix'),
+      })
+    }
+    expect(writes).toEqual([])
+  })
+
   for (const source of [
     'projectSettings',
     'localSettings',

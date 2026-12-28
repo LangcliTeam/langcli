@@ -124,11 +124,16 @@ describe('buildOrchestratorTools', () => {
     expect(under).toContain(FILE_EDIT_TOOL_NAME)
     expect(under).toContain(FILE_WRITE_TOOL_NAME)
     expect(under).toContain(ORCHESTRATOR_ESCALATE_TOOL_NAME)
+    expect(under).toContain(ENTER_PLAN_MODE_TOOL_NAME)
     expect(under).not.toContain(ORCHESTRATOR_HANDOFF_TOOL_NAME)
 
     const exhausted = buildOrchestratorTools(baseTools, 'executing', 3).map(t => t.name)
     expect(exhausted).toContain(FILE_EDIT_TOOL_NAME)
     expect(exhausted).not.toContain(ORCHESTRATOR_ESCALATE_TOOL_NAME)
+    expect(exhausted).not.toContain(ENTER_PLAN_MODE_TOOL_NAME)
+    expect(formatExecutorToolsSummary(baseTools, 3)).not.toContain(
+      ENTER_PLAN_MODE_TOOL_NAME,
+    )
   })
 })
 
@@ -315,6 +320,28 @@ describe('evaluateOrchestratorTransition', () => {
     expect(r3.nextHandoffCount).toBe(2)
     expect(r3.nextConsecutiveErrors).toBe(0)
     expect(r3.transitionEvent).toBe('escalate_auto')
+  })
+
+  test('repeated invalid or denied control calls keep the active plan and budget', () => {
+    for (const name of [
+      ORCHESTRATOR_ESCALATE_TOOL_NAME,
+      ENTER_PLAN_MODE_TOOL_NAME,
+    ]) {
+      const decision = evaluateOrchestratorTransition({
+        phase: 'executing',
+        handoffCount: 1,
+        consecutiveErrors: 2,
+        activePlan: 'Original plan',
+        toolUseBlocks: [{ type: 'tool_use', id: 'bad', name, input: {} }],
+        toolResults: [toolResultMsg('bad', true)],
+        repetitionTriggered: true,
+      })
+      expect(decision.nextPhase).toBe('executing')
+      expect(decision.nextHandoffCount).toBe(1)
+      expect(decision.nextConsecutiveErrors).toBe(2)
+      expect(decision.nextActivePlan).toBe('Original plan')
+      expect(decision.transitionEvent).toBeUndefined()
+    }
   })
 
   test('auto-escalates on repetition trigger and stops escalating once maxHandoffs is reached', () => {

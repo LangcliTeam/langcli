@@ -21,6 +21,7 @@ import type { SettingsJson } from '../settings/types.js'
 import { LANGROUTER_AUTO_CONFIG } from './configs.js'
 import {
   getBlockedModelTarget,
+  getInvalidModelTargetError,
   getOrchestratorModelError,
 } from './modelAllowlist.js'
 
@@ -69,6 +70,8 @@ export function saveModelSelection(
     const blocked = getOrchestratorModelError(config, effective.availableModels)
     if (blocked) return { error: blocked }
   } else if (model) {
+    const error = getInvalidModelTargetError(model)
+    if (error) return { error }
     const blocked = getBlockedModelTarget(model, effective.availableModels)
     if (blocked !== undefined) {
       return { error: `Model "${blocked}" is not allowed by availableModels.` }

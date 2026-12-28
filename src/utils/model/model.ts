@@ -2,7 +2,7 @@ import { getMainLoopModelOverride } from '../../bootstrap/state.js'
 import type { ModelProviders } from '../settings/types.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
 import { isOrchestratorModel } from '../orchestrator.js'
-import { isModelAllowed } from './modelAllowlist.js'
+import { getInvalidModelTargetError, isModelAllowed } from './modelAllowlist.js'
 import { capitalize } from '../stringUtils.js'
 import {
   stripModelContextSuffix,
@@ -22,9 +22,6 @@ import {
   MIMO_2_6_PRO_CONFIG,
   MIMO_2_6_FLASH_CONFIG,
 } from './configs.js'
-import {
-  has1mContext,
-} from '../context.js'
 import {
   getJoyshipTokens,
   isJoyshipAuthActive,
@@ -68,7 +65,8 @@ export function getUserSpecifiedModelSetting(): ModelSetting | undefined {
   if (
     specifiedModel &&
     !isOrchestratorModel(specifiedModel) &&
-    !isModelAllowed(specifiedModel)
+    !isModelAllowed(specifiedModel) &&
+    !getInvalidModelTargetError(specifiedModel)
   ) {
     return undefined
   }
@@ -330,39 +328,29 @@ export function parseUserSpecifiedModel(
     return MIMO_2_6_FLASH_CONFIG
   }
 
-  const normalizedModel = modelInputTrimmed.toLowerCase()
-
-  const has1mTag = has1mContext(normalizedModel)
-  const modelString = has1mTag
-    ? normalizedModel.replace(/\[1m]$/i, '').trim()
-    : normalizedModel
-
-  if (isModelAlias(modelString)) {
-    switch (modelString) {
-      case 'opusplan':
-        return getDefaultSonnetModel() + (has1mTag ? '[1m]' : '') // Sonnet is default, Opus in plan mode
-      case 'sonnet':
-        return getDefaultSonnetModel() + (has1mTag ? '[1m]' : '')
-      case 'haiku':
-        return getDefaultHaikuModel() + (has1mTag ? '[1m]' : '')
-      case 'opus':
-        return getDefaultOpusModel() + (has1mTag ? '[1m]' : '')
-      case 'best':
-        return getBestModel()
-      case 'deepseek':
-        return DEEPSEEK_V4_FLASH_CONFIG + (has1mTag ? '[1m]' : '')
-      case 'moonshot':
-        return MOONSHOT_KIMI_K3_1_CONFIG + (has1mTag ? '[1m]' : '')
-      case 'minimax':
-        return MINIMAX_M3_CONFIG + (has1mTag ? '[1m]' : '')
-      default:
-    }
+  // A tag is syntax even when the corresponding context window is disabled.
+  // Resolve the base alias first and leave window eligibility to context.ts.
+  const base = stripModelContextSuffix(modelInputTrimmed)
+  const suffix = modelInputTrimmed.slice(base.length).toLowerCase()
+  switch (base.trim().toLowerCase()) {
+    case 'opusplan':
+    case 'sonnet':
+      return getDefaultSonnetModel() + suffix
+    case 'haiku':
+      return getDefaultHaikuModel() + suffix
+    case 'opus':
+      return getDefaultOpusModel() + suffix
+    case 'best':
+      return getBestModel() + suffix
+    case 'deepseek':
+      return DEEPSEEK_V4_FLASH_CONFIG + suffix
+    case 'moonshot':
+      return MOONSHOT_KIMI_K3_1_CONFIG + suffix
+    case 'minimax':
+      return MINIMAX_M3_CONFIG + suffix
+    default:
+      return base.trim() + suffix
   }
-
-  if (has1mTag) {
-    return modelInputTrimmed.replace(/\[1m\]$/i, '').trim() + '[1m]'
-  }
-  return modelInputTrimmed
 }
 
 export function modelDisplayString(model: ModelSetting): string {

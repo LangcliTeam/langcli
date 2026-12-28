@@ -7,14 +7,17 @@ import * as commands from '../../src/commands.js'
 import * as bootstrap from '../../src/bootstrap/state.js'
 import type { CanUseToolFn } from '../../src/hooks/useCanUseTool.js'
 import { query } from '../../src/query.js'
+import * as queryConfig from '../../src/query/config.js'
 import type { QueryDeps } from '../../src/query/deps.js'
 import { FallbackTriggeredError } from '../../src/services/api/withRetry.js'
+import { isOrchestratorBatchPaused } from '../../src/services/tools/toolExecution.js'
 import {
   type AppState,
   getDefaultAppState,
 } from '../../src/state/AppStateStore.js'
 import { createStore } from '../../src/state/store.js'
 import { BashTool } from '../../src/tools/BashTool/BashTool.js'
+import { EnterPlanModeTool } from '../../src/tools/EnterPlanModeTool/EnterPlanModeTool.js'
 import { ExitPlanModeV2Tool } from '../../src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
 import { FileEditTool } from '../../src/tools/FileEditTool/FileEditTool.js'
 import { FileReadTool } from '../../src/tools/FileReadTool/FileReadTool.js'
@@ -32,11 +35,13 @@ import * as modelConfig from '../../src/utils/model/model.js'
 import {
   getBlockedModelTarget,
   isModelAllowed,
+  resolveAllowedOrchestratorModel,
 } from '../../src/utils/model/modelAllowlist.js'
 import {
   getModelIdentitySection,
   replaceModelIdentitySection,
 } from '../../src/utils/model/modelIdentity.js'
+import { validateModel } from '../../src/utils/model/validateModel.js'
 import {
   OrchestratorEscalateTool,
   OrchestratorHandoffTool,
@@ -57,6 +62,7 @@ import * as plans from '../../src/utils/plans.js'
 import * as planMode from '../../src/utils/planModeV2.js'
 import * as settings from '../../src/utils/settings/settings.js'
 import type { SettingsJson } from '../../src/utils/settings/types.js'
+import * as sideQueries from '../../src/utils/sideQuery.js'
 import * as skillUsage from '../../src/utils/suggestions/skillUsageTracking.js'
 import { asSystemPrompt } from '../../src/utils/systemPromptType.js'
 
@@ -76,6 +82,8 @@ const escalate = {
 type Call = { name: string; input: Record<string, unknown>; id?: string }
 type Request = {
   model: string
+  effortValue?: string | number
+  skipEffortEnvOverride?: boolean
   fallbackModel?: string
   prompt: string
   tools: string[]
@@ -118,6 +126,7 @@ async function run(
     planMode?: boolean
     approvedPlan?: string
     overloadAt?: number
+    compactAt?: number
     streamingFallback?: boolean
   } = {},
 ) {
@@ -189,7 +198,12 @@ async function run(
   const replies: AssistantMessage[] = []
   const notices: string[] = []
   const deps: QueryDeps = {
-    microcompact: async messages => ({ messages }),
+    microcompact: async messages => ({
+      messages:
+        requests.length + 1 === options.compactAt
+          ? [createUserMessage({ content: 'Compacted history' })]
+          : messages,
+    }),
     autocompact: async (_, ctx) => {
       prepared.push(ctx.options.mainLoopModel)
       return { wasCompacted: false }
@@ -197,13 +211,21 @@ async function run(
     uuid: () => crypto.randomUUID(),
     async *callModel({
       messages,
-      options: { model, fallbackModel, onStreamingFallback },
+      options: {
+        model,
+        effortValue,
+        skipEffortEnvOverride,
+        fallbackModel,
+        onStreamingFallback,
+      },
       systemPrompt,
       tools,
     }) {
       const batch = script[requests.length]
       requests.push({
         model,
+        effortValue,
+        skipEffortEnvOverride,
         fallbackModel,
         prompt: systemPrompt.join('\n'),
         tools: tools.map(t => t.name),
@@ -318,6 +340,68 @@ describe('Orchestrator dispatch', () => {
     expect((await run([], { model })).requests).toHaveLength(1)
     current = { availableModels: ['moonshot', 'kimi-k2.5'] }
     expect((await run([], { model })).requests).toHaveLength(0)
+  })
+
+  test('a Moonshot family entry allows the Kimi planner until a version narrows it', async () => {
+    const config = normalizeOrchestratorConfig({
+      planner: { model: 'kimi-k3.1-pro' },
+      executor: { model: 'glm-5.3-flash' },
+    })
+    const models = [config.planner.model, config.executor.model]
+    for (const planner of ['moonshot', config.planner.model]) {
+      current = { availableModels: [planner, config.executor.model] }
+      const { requests } = await run([[handoff]], { config })
+      expect(requests.map(r => r.model)).toEqual(models)
+    }
+    current = {
+      availableModels: ['moonshot', 'kimi-k2.5', config.executor.model],
+    }
+    expect((await run([[handoff]], { config })).requests).toEqual([])
+  })
+
+  test('a tagged mode is rejected before validation, dispatch and fallback', async () => {
+    for (const model of ['orchestrator[1m]', ' Orchestrator[2M] ']) {
+      expect(await validateModel(model)).toMatchObject({
+        valid: false,
+        error: expect.stringContaining('context suffix'),
+      })
+      expect(() => resolveAllowedOrchestratorModel(model, pair)).toThrow(
+        'context suffix',
+      )
+      for (const options of [{ model }, { fallbackModel: model }]) {
+        const { requests, prepared, replies } = await run([], options)
+        expect(prepared).toEqual([])
+        expect(requests).toEqual([])
+        expect(JSON.stringify(replies)).toContain('context suffix')
+      }
+    }
+  })
+
+  test('typed aliases with a window tag do not issue validation requests to Messages', async () => {
+    const probe = spyOn(sideQueries, 'sideQuery').mockRejectedValue(
+      new Error('Unexpected model probe'),
+    )
+    spies.push(probe)
+    for (const alias of ['DeepSeek[1M]', 'moonshot[1m]', 'minimax[2m]']) {
+      expect(await validateModel(alias)).toEqual({ valid: true })
+    }
+    current = { availableModels: ['minimax'] }
+    expect((await validateModel('moonshot[1m]')).valid).toBe(false)
+    expect(probe).not.toHaveBeenCalled()
+  })
+
+  test('a provider override cannot turn a concrete model into a literal mode ID', async () => {
+    for (const target of ['orchestrator', 'Orchestrator[1M]']) {
+      process.env.OPENAI_MODEL = target
+      for (const model of ['orchestrator', pair.planner.model]) {
+        const { requests, prepared, replies } = await run([[handoff]], {
+          model,
+        })
+        expect(prepared).toEqual([])
+        expect(requests).toEqual([])
+        expect(JSON.stringify(replies)).toContain('concrete model')
+      }
+    }
   })
 
   test('context tags preserve the allowed model without authorizing another target', async () => {
@@ -591,6 +675,41 @@ describe('Orchestrator dispatch', () => {
     )
   })
 
+  for (const target of ['deepseek-flash', 'kimi-k3.1-pro']) {
+    test(`effort, identities and live handoff labels follow ${target}`, async () => {
+      process.env.OPENAI_MODEL = target
+      const config = normalizeOrchestratorConfig({
+        planner: { model: pair.planner.model, effort: 'xhigh' },
+        executor: { model: pair.executor.model, effort: 'medium' },
+      })
+      const { requests, notices } = await run([[handoff], [escalate]], {
+        config,
+      })
+      const label = modelConfig.renderModelName(target)
+      expect(requests.map(r => r.model)).toEqual([
+        config.planner.model,
+        config.executor.model,
+        config.planner.model,
+      ])
+      for (const request of requests) {
+        expect(request.effortValue).toBe('high')
+        expect(request.skipEffortEnvOverride).toBe(true)
+        expect(request.prompt).toContain(`The exact model ID is ${target}.`)
+        expect(request.prompt).toContain(`model (${label})`)
+      }
+      expect(notices).toContain(
+        `Orchestrator: handed off from ${label} to ${label}`,
+      )
+      expect(
+        notices.some(n =>
+          n.includes(`escalated from ${label} back to ${label}`),
+        ),
+      ).toBe(true)
+      expect(config.planner.effort).toBe('xhigh')
+      expect(config.executor.effort).toBe('medium')
+    })
+  }
+
   test('a distinct fallback is used at most once across later tool batches', async () => {
     const { requests } = await run(
       [[], [{ name: 'Read', input: { file_path: 'absent' } }]],
@@ -630,6 +749,189 @@ describe('Orchestrator dispatch', () => {
 })
 
 describe('Orchestrator approval and handoff', () => {
+  const enter = { name: 'EnterPlanMode', input: {} }
+  const exit = { name: 'ExitPlanMode', input: {} }
+  function mockPlanApproval(
+    filePath = '/tmp/orchestrator/plan.md',
+    plan = 'Revised by the user',
+  ): Tool {
+    spies.push(
+      spyOn(plans, 'getPlanFilePath').mockReturnValue(filePath),
+      spyOn(planMode, 'getPlanModeV2AgentCount').mockReturnValue(1),
+      spyOn(bootstrap, 'handlePlanModeTransition').mockImplementation(() => {}),
+    )
+    return {
+      ...ExitPlanModeV2Tool,
+      async call(_, context) {
+        context.setAppState(prev => ({
+          ...prev,
+          toolPermissionContext: {
+            ...prev.toolPermissionContext,
+            mode: 'default',
+          },
+        }))
+        return { data: { plan, isAgent: false, filePath } }
+      },
+    }
+  }
+
+  function recordingWriteTool(paths: string[]): Tool {
+    return {
+      ...FileWriteTool,
+      async validateInput() {
+        return { result: true }
+      },
+      async call(input) {
+        paths.push(String(input.file_path))
+        return { data: 'written' }
+      },
+      mapToolResultToToolResultBlockParam: (_, id) => ({
+        type: 'tool_result',
+        tool_use_id: id,
+        content: 'written',
+      }),
+    }
+  }
+
+  function setStreaming(streaming: boolean) {
+    const config = queryConfig.buildQueryConfig()
+    spies.push(
+      spyOn(queryConfig, 'buildQueryConfig').mockReturnValue({
+        ...config,
+        gates: { ...config.gates, streamingToolExecution: streaming },
+      }),
+    )
+  }
+
+  test('a manual plan mode change still requires approval after the last handoff', async () => {
+    const read = { name: 'Read', input: { file_path: 'missing' } }
+    const { requests } = await run(
+      [[handoff], [escalate], [handoff], [enter], [read], [exit]],
+      {
+        tools: [EnterPlanModeTool, mockPlanApproval(), FileReadTool],
+        canUseTool: async (tool, input, context) => {
+          if (tool.name === read.name) {
+            context.setAppState(prev => ({
+              ...prev,
+              toolPermissionContext: {
+                ...prev.toolPermissionContext,
+                mode: 'plan',
+              },
+            }))
+          }
+          return { behavior: 'allow', updatedInput: input }
+        },
+      },
+    )
+    expect(requests[3]!.tools).not.toContain(enter.name)
+    expect(requests[2]!.prompt).not.toContain(enter.name)
+    expect(requests[4]!.model).toBe('deepseek-flash')
+    expect(requests[5]!.tools).toContain(exit.name)
+    expect(requests[5]!.tools).not.toContain(handoff.name)
+    expect(requests[6]!.model).toBe('deepseek-flash')
+    expect(requests[6]!.prompt).toContain('Revised by the user')
+    expect(requests[6]!.tools).not.toContain(escalate.name)
+  })
+
+  for (const streaming of [false, true]) {
+    test(`model-initiated plan mode pauses the batch and uses the escalation budget (streaming=${streaming})`, async () => {
+      setStreaming(streaming)
+      const permissions: string[] = []
+      const writes: string[] = []
+      const write = {
+        name: 'Write',
+        input: { file_path: 'after', content: 'no' },
+      }
+      const { requests, notices } = await run(
+        [[handoff], [enter, exit, write], [exit], [enter], [escalate]],
+        {
+          tools: [
+            EnterPlanModeTool,
+            mockPlanApproval(),
+            recordingWriteTool(writes),
+          ],
+          canUseTool: async (tool, input) => {
+            permissions.push(tool.name)
+            return { behavior: 'allow', updatedInput: input }
+          },
+        },
+      )
+      expect(writes).toEqual([])
+      expect(permissions).toEqual([handoff.name, enter.name, exit.name])
+      expect(requests[1]!.tools).toContain(enter.name)
+      expect(requests[2]!.tools).toContain(exit.name)
+      expect(requests[2]!.tools).not.toContain(handoff.name)
+      expect(requests[3]!.prompt).toContain('Revised by the user')
+      for (const request of requests.slice(3)) {
+        expect(request.model).toBe('deepseek-flash')
+        expect(request.prompt).toContain('Handoff budget reached')
+        expect(request.tools).not.toContain(enter.name)
+        expect(request.tools).not.toContain(escalate.name)
+      }
+      expect(notices.filter(n => n.startsWith('Orchestrator:'))).toHaveLength(3)
+    })
+
+    test(`a successful escalation stops later calls in the batch (streaming=${streaming})`, async () => {
+      setStreaming(streaming)
+      const actions: string[] = []
+      const write = recordingWriteTool(actions)
+      const action = (file_path: string) => ({
+        name: write.name,
+        input: { file_path, content: 'test' },
+      })
+      const rejected = { name: escalate.name, input: { reason: 'deny' } }
+      const shell = { name: 'Bash', input: { command: 'pwd' } }
+      const permissions: string[] = []
+      const { requests } = await run(
+        [
+          [handoff],
+          [{ ...escalate, input: { reason: ' ' } }, action('after-invalid')],
+          [rejected, action('after-denied')],
+          [
+            action('before'),
+            escalate,
+            shell,
+            action('after'),
+            action('after-again'),
+          ],
+          [handoff],
+          [action('next-executor')],
+        ],
+        {
+          tools: [write, BashTool],
+          canUseTool: async (tool, input) => {
+            permissions.push(tool.name)
+            if (tool.name === escalate.name && input.reason === 'deny') {
+              return {
+                behavior: 'deny',
+                message: 'Try again',
+                decisionReason: { type: 'other', reason: 'test' },
+              }
+            }
+            return { behavior: 'allow', updatedInput: input }
+          },
+        },
+      )
+      expect(permissions).not.toContain(shell.name)
+      expect(actions).toEqual([
+        'after-invalid',
+        'after-denied',
+        'before',
+        'next-executor',
+      ])
+      const history = requests[4]!.history.flatMap(m =>
+        Array.isArray(m.message.content) ? m.message.content : [],
+      )
+      const calls = history.filter(b => b.type === 'tool_use')
+      const results = history.filter(b => b.type === 'tool_result')
+      expect(results.map(b => b.tool_use_id)).toEqual(calls.map(b => b.id))
+      for (const result of results.slice(-3)) {
+        expect(result.is_error).toBe(true)
+        expect(result.content).toContain('escalat')
+      }
+    })
+  }
+
   test('uses the approved plan, summary, reason and attempts in the next phase', async () => {
     const { requests, notices } = await run([[handoff], [escalate]], {
       canUseTool: async tool => ({
@@ -642,11 +944,111 @@ describe('Orchestrator approval and handoff', () => {
     })
     expect(requests[1]!.prompt).toContain('## Active Plan\nOnly inspect README')
     expect(requests[1]!.prompt).not.toContain(handoff.input.plan)
+    expect(requests[2]!.prompt).toContain('Only inspect README')
+    const history = requests[2]!.history.flatMap(m =>
+      Array.isArray(m.message.content) ? m.message.content : [],
+    )
+    expect(history).toContainEqual(
+      expect.objectContaining({
+        type: 'tool_use',
+        name: handoff.name,
+        input: handoff.input,
+      }),
+    )
+    expect(history).toContainEqual(
+      expect.objectContaining({
+        type: 'tool_result',
+        content: expect.stringContaining('Only inspect README'),
+      }),
+    )
     expect(notices.join('\n')).toContain('Narrow scope')
     expect(notices.join('\n')).toContain('Missing README')
     expect(
       JSON.stringify(requests[2]!.history.map(m => m.message.content)),
     ).toContain('Checked root')
+  })
+
+  test('automatic replanning and fallback retain the final plan and its indentation', async () => {
+    const approved = 'Inspect only:\n    docs/\n    README.md'
+    const missing = ['a', 'b', 'c'].map(file_path => [
+      { name: 'Read', input: { file_path } },
+    ])
+    const { requests } = await run([[handoff], ...missing], {
+      tools: [FileReadTool],
+      fallbackModel: pair.planner.model,
+      overloadAt: 5,
+      canUseTool: async tool =>
+        tool.name === handoff.name
+          ? { behavior: 'allow', updatedInput: { plan: approved } }
+          : {
+              behavior: 'deny',
+              message: 'missing',
+              decisionReason: { type: 'other', reason: 'test' },
+            },
+    })
+    expect(requests).toHaveLength(6)
+    expect(requests[4]!.prompt).toContain(approved)
+    expect(requests[5]!.model).toBe(pair.planner.model)
+    expect(requests[5]!.prompt).not.toContain('Orchestrator Mode')
+    const results = requests[5]!.history
+      .flatMap(m => (Array.isArray(m.message.content) ? m.message.content : []))
+      .filter(b => b.type === 'tool_result')
+    expect(results[0]!.content).toContain(approved)
+  })
+
+  test('a fallback retains the approved scope after the paired result was compacted away', async () => {
+    const approved = 'Only inspect the docs'
+    const { requests } = await run([[handoff], [escalate]], {
+      fallbackModel: pair.planner.model,
+      overloadAt: 3,
+      compactAt: 3,
+      canUseTool: async (tool, input) => ({
+        behavior: 'allow',
+        updatedInput: tool.name === handoff.name ? { plan: approved } : input,
+      }),
+    })
+    const fallback = requests[3]!
+    expect(fallback.model).toBe(pair.planner.model)
+    expect(JSON.stringify(fallback.history)).not.toContain(approved)
+    expect(fallback.prompt).toContain(approved)
+    expect(fallback.prompt).not.toContain('Orchestrator Mode')
+    expect(fallback.tools).not.toContain(handoff.name)
+  })
+
+  test.each([
+    'raw',
+    'updated',
+  ])('blank %s control input does not spend a transition', async source => {
+    let rewrites = 0
+    const blank = (call: Call) => ({
+      ...call,
+      input:
+        call.name === handoff.name ? { plan: '  \n\t' } : { reason: ' \t ' },
+    })
+    const commands = [handoff, handoff, escalate, escalate, handoff]
+    const script = commands.map((call, i) => [
+      source === 'raw' && (i === 0 || i === 2) ? blank(call) : call,
+    ])
+    const { requests, notices } = await run(script, {
+      canUseTool: async (tool, input) => ({
+        behavior: 'allow',
+        updatedInput:
+          source === 'updated' && [0, 2].includes(rewrites++)
+            ? blank({ name: tool.name, input }).input
+            : input,
+      }),
+    })
+    const p = 'claude-opus-5-5'
+    const e = 'deepseek-flash'
+    expect(requests.map(r => r.model)).toEqual([p, p, e, e, p, e])
+    expect(notices.filter(n => n.startsWith('Orchestrator:'))).toHaveLength(3)
+    const errors = requests
+      .at(-1)!
+      .history.flatMap(m =>
+        Array.isArray(m.message.content) ? m.message.content : [],
+      )
+      .filter(b => b.type === 'tool_result' && b.is_error)
+    expect(errors).toHaveLength(2)
   })
 
   test('a hook cannot switch phases with an invalid replacement input', async () => {
@@ -701,39 +1103,9 @@ describe('Orchestrator approval and handoff', () => {
 
   test('native plan mode restricts writes to the plan and waits for exit approval', async () => {
     const path = '/tmp/orchestrator/current-plan.md'
-    spies.push(spyOn(plans, 'getPlanFilePath').mockReturnValue(path))
-    spies.push(spyOn(planMode, 'getPlanModeV2AgentCount').mockReturnValue(1))
     const writes: string[] = []
-    const write: Tool = {
-      ...FileWriteTool,
-      async validateInput() {
-        return { result: true }
-      },
-      async call(input) {
-        writes.push(String(input.file_path))
-        return { data: 'written' }
-      },
-      mapToolResultToToolResultBlockParam: (_, id) => ({
-        type: 'tool_result',
-        tool_use_id: id,
-        content: 'written',
-      }),
-    }
-    const exit: Tool = {
-      ...ExitPlanModeV2Tool,
-      async call(_, context) {
-        context.setAppState(prev => ({
-          ...prev,
-          toolPermissionContext: {
-            ...prev.toolPermissionContext,
-            mode: 'default',
-          },
-        }))
-        return {
-          data: { plan: 'Approved revision', isAgent: false, filePath: path },
-        }
-      },
-    }
+    const write = recordingWriteTool(writes)
+    const exit = mockPlanApproval(path, 'Approved revision')
     let approvals = 0
     let writeAttempts = 0
     const plan = { name: 'Write', input: { file_path: path, content: 'draft' } }
@@ -899,6 +1271,7 @@ describe('Orchestrator shared history and subagents', () => {
             options: {
               ...parent.options,
               mainLoopModel: pair.executor.model,
+              orchestratorEscalation: 'exhausted',
               tools,
               refreshTools: () => tools,
             },
@@ -915,6 +1288,21 @@ describe('Orchestrator shared history and subagents', () => {
     ])
     for (const child of children) {
       expect(child.options.tools.map(t => t.name)).toEqual(['Read'])
+      expect(child.options.orchestratorEscalation).toBeUndefined()
+      // A fork may inherit the Executor's model and have its own plan mode.
+      const state = child.getAppState()
+      expect(
+        isOrchestratorBatchPaused({
+          ...child,
+          getAppState: () => ({
+            ...state,
+            toolPermissionContext: {
+              ...state.toolPermissionContext,
+              mode: 'plan',
+            },
+          }),
+        }),
+      ).toBe(false)
       if (child.options.mainLoopModel === pair.executor.model) {
         expect(child.options.refreshTools?.().map(t => t.name)).toEqual([
           'Read',

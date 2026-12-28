@@ -52,6 +52,14 @@ export const DEFAULT_ORCHESTRATOR_CONFIG: OrchestratorConfig = {
 export const ORCHESTRATOR_MAX_HANDOFFS = 4
 export const ORCHESTRATOR_MAX_CONSECUTIVE_TOOL_ERRORS = 3
 
+// Going back to the Planner must leave room for a return to the Executor.
+export function canEscalateOrchestrator(
+  handoffCount: number,
+  maxHandoffs = ORCHESTRATOR_MAX_HANDOFFS,
+): boolean {
+  return handoffCount < maxHandoffs - 1
+}
+
 export function isOrchestratorModel(
   model: string | null | undefined,
 ): boolean {

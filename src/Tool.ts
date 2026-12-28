@@ -166,6 +166,8 @@ export type ToolUseContext = {
     tools: Tools
     /** Phase of this tool batch, independent of subsequent UI state changes. */
     orchestratorPhase?: OrchestratorPhase
+    /** Executor-only guard, reset before the next tool batch. */
+    orchestratorEscalation?: 'exhausted' | 'pending'
     /** Only set for a Planner batch subject to native plan approval. */
     orchestratorPlanFilePath?: string
     verbose: boolean

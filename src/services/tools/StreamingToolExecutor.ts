@@ -9,7 +9,11 @@ import { findToolByName, type Tools, type ToolUseContext } from '../../Tool.js'
 import { BASH_TOOL_NAME } from '../../tools/BashTool/toolName.js'
 import type { AssistantMessage, Message } from '../../types/message.js'
 import { createChildAbortController } from '../../utils/abortController.js'
-import { runToolUse } from './toolExecution.js'
+import {
+  isOrchestratorBatchPaused,
+  isToolCallConcurrencySafe,
+  runToolUse,
+} from './toolExecution.js'
 
 type MessageUpdate = {
   message?: Message
@@ -101,16 +105,11 @@ export class StreamingToolExecutor {
       return
     }
 
-    const parsedInput = toolDefinition.inputSchema.safeParse(block.input)
-    const isConcurrencySafe = parsedInput?.success
-      ? (() => {
-          try {
-            return Boolean(toolDefinition.isConcurrencySafe(parsedInput.data))
-          } catch {
-            return false
-          }
-        })()
-      : false
+    const isConcurrencySafe = isToolCallConcurrencySafe(
+      toolDefinition,
+      block.input,
+      this.toolUseContext,
+    )
     this.tools.push({
       id: block.id,
       block,
@@ -356,7 +355,11 @@ export class StreamingToolExecutor {
           // Only Bash errors cancel siblings. Bash commands often have implicit
           // dependency chains (e.g. mkdir fails → subsequent commands pointless).
           // Read/WebFetch/etc are independent — one failure shouldn't nuke the rest.
-          if (tool.block.name === BASH_TOOL_NAME) {
+          // A skipped Bash call never ran. Preserve the skip reason on siblings.
+          if (
+            tool.block.name === BASH_TOOL_NAME &&
+            !isOrchestratorBatchPaused(this.toolUseContext)
+          ) {
             this.hasErrored = true
             this.erroredToolDescription = this.getToolDescription(tool)
             this.siblingAbortController.abort('sibling_error')

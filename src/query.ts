@@ -81,27 +81,26 @@ import { headlessProfilerCheckpoint } from './utils/headlessProfiler.js'
 import {
   getRuntimeMainLoopModel,
   parseUserSpecifiedModel,
-  renderModelName,
 } from './utils/model/model.js'
 import { LANGROUTER_AUTO_CONFIG } from './utils/model/configs.js'
 import {
   getModelIdentitySection,
+  getRequestModelLabel,
   replaceModelIdentitySection,
 } from './utils/model/modelIdentity.js'
 import { getAPIProvider, getRequestModelId } from './utils/model/providers.js'
 import { getPlanFilePath } from './utils/plans.js'
 import {
   getBlockedModelTarget,
+  getInvalidModelTargetError,
   getOrchestratorModelError,
 } from './utils/model/modelAllowlist.js'
+import { clampEffortToSupported } from './utils/effort.js'
 import {
-  clampEffortToSupported,
-} from './utils/effort.js'
-import {
+  canEscalateOrchestrator,
   getOrchestratorRoleConfig,
   isOrchestratorModel,
   normalizeOrchestratorConfig,
-  ORCHESTRATOR_MAX_HANDOFFS,
   ORCHESTRATOR_MODEL_ID,
   type OrchestratorPhase,
   resolveConcreteModelForOrchestrator,
@@ -111,6 +110,7 @@ import {
   buildOrchestratorTools,
   evaluateOrchestratorTransition,
   formatExecutorToolsSummary,
+  isOrchestratorControlTool,
   withoutOrchestratorTools,
 } from './utils/orchestratorTools.js'
 import {
@@ -363,6 +363,8 @@ async function* queryLoop(
   // single-model and role loops, including forks and post-fallback turns.
   function selectionError(ctx: ToolUseContext): string | undefined {
     const model = ctx.options.mainLoopModel
+    const invalid = getInvalidModelTargetError(model)
+    if (invalid) return invalid
     if (orchestratorActive || isOrchestratorModel(model)) {
       return getOrchestratorModelError(
         normalizeOrchestratorConfig(ctx.getAppState().orchestratorConfig),
@@ -381,7 +383,10 @@ async function* queryLoop(
     return { reason: 'model_not_allowed' } as const
   }
   // Prefetch and compaction may themselves make requests.
-  const initialError = selectionError(state.toolUseContext)
+  const initialError =
+    selectionError(state.toolUseContext) ??
+    (fallbackModel &&
+      getInvalidModelTargetError(parseUserSpecifiedModel(fallbackModel)))
   if (initialError) return yield* rejectSelection(initialError)
   if (orchestratorActive) {
     const initial = state.toolUseContext.getAppState()
@@ -443,6 +448,7 @@ async function* queryLoop(
           ...toolUseContext.options,
           tools: orchestratorBaseTools,
           orchestratorPhase: undefined,
+          orchestratorEscalation: undefined,
           orchestratorPlanFilePath: undefined,
         },
       }
@@ -706,6 +712,7 @@ async function* queryLoop(
               ...ctx.options,
               tools: orchestratorBaseTools,
               orchestratorPhase: undefined,
+              orchestratorEscalation: undefined,
               orchestratorPlanFilePath: undefined,
               ...(concreteModel ? { mainLoopModel: concreteModel } : {}),
             },
@@ -737,13 +744,21 @@ async function* queryLoop(
           ...toolUseContext.options,
           tools: effectiveTools,
           orchestratorPhase,
+          orchestratorEscalation:
+            orchestratorPhase === 'executing' &&
+            !canEscalateOrchestrator(orchestratorHandoffCount)
+              ? 'exhausted'
+              : undefined,
           orchestratorPlanFilePath: planFilePath,
         },
       }
       setOrchestratorPhase(orchestratorPhase)
     }
     let effectiveEffortValue = orchestratorRole
-      ? clampEffortToSupported(orchestratorRole.model, orchestratorRole.effort)
+      ? clampEffortToSupported(
+          getRequestModelId(orchestratorRole.model),
+          orchestratorRole.effort,
+        )
       : appState.effortValue
     let skipEffortEnvOverride = Boolean(orchestratorRole)
     let currentModel = orchestratorRole
@@ -777,8 +792,14 @@ async function* queryLoop(
         return replaceModelIdentitySection(fullSystemPrompt, initialModel, model)
       }
       const identity = getModelIdentitySection(model)
-      return identity
-        ? asSystemPrompt([...fullSystemPrompt, identity])
+      // Compaction can remove the paired result. Keep the latest approved
+      // scope when leaving Orchestrator, without restoring its role tools.
+      const extra = identity ? [identity] : []
+      if (fallbackConsumed && orchestratorActivePlan) {
+        extra.push(`## Last execution plan\n${orchestratorActivePlan}`)
+      }
+      return extra.length
+        ? asSystemPrompt([...fullSystemPrompt, ...extra])
         : fullSystemPrompt
     }
     const modelPrompt = promptForModel(currentModel)
@@ -788,17 +809,20 @@ async function* queryLoop(
           buildOrchestratorSystemPromptAddendum({
             phase: orchestratorPhase,
             planFilePath,
-            plannerModelName: renderModelName(
-              getRequestModelId(orchestratorConfig.planner.model),
+            plannerModelName: getRequestModelLabel(
+              orchestratorConfig.planner.model,
             ),
-            executorModelName: renderModelName(
-              getRequestModelId(orchestratorConfig.executor.model),
+            executorModelName: getRequestModelLabel(
+              orchestratorConfig.executor.model,
             ),
             activePlan: orchestratorActivePlan,
             handoffCount: orchestratorHandoffCount,
             executorToolNames:
               orchestratorPhase === 'planning'
-                ? formatExecutorToolsSummary(orchestratorBaseTools)
+                ? formatExecutorToolsSummary(
+                    orchestratorBaseTools,
+                    orchestratorHandoffCount + 1,
+                  )
                 : undefined,
           }),
         ])
@@ -1190,6 +1214,8 @@ async function* queryLoop(
               if (error) return yield* rejectSelection(error)
               fallback = getOrchestratorRoleConfig(pair, orchestratorPhase).model
             } else {
+              const error = getInvalidModelTargetError(fallback)
+              if (error) return yield* rejectSelection(error)
               const blocked = getBlockedModelTarget(fallback)
               if (blocked !== undefined) {
                 return yield* rejectSelection(
@@ -1208,6 +1234,7 @@ async function* queryLoop(
                   ? {
                       tools: orchestratorBaseTools,
                       orchestratorPhase: undefined,
+                      orchestratorEscalation: undefined,
                       orchestratorPlanFilePath: undefined,
                     }
                   : {}),
@@ -1255,7 +1282,7 @@ async function* queryLoop(
             // Yield system message about fallback — use 'warning' level so
             // users see the notification without needing verbose mode
             yield createSystemMessage(
-              `Switched to ${renderModelName(fallback)} due to high demand for ${renderModelName(innerError.originalModel)}`,
+              `Switched to ${getRequestModelLabel(fallback)} due to high demand for ${getRequestModelLabel(innerError.originalModel)}`,
               'warning',
             )
 
@@ -1765,7 +1792,8 @@ async function* queryLoop(
     const canOrchestratorEscalateRepetition =
       orchestratorActive &&
       orchestratorPhase === 'executing' &&
-      orchestratorHandoffCount < ORCHESTRATOR_MAX_HANDOFFS - 1
+      canEscalateOrchestrator(orchestratorHandoffCount) &&
+      toolUseBlocks.some(block => !isOrchestratorControlTool(block.name))
     const shouldAbortForRepetition =
       repetition.shouldAbort &&
       !hasPendingAddressedCommands &&
@@ -2086,6 +2114,7 @@ async function* queryLoop(
             ...updatedToolUseContext.options,
             tools: orchestratorBaseTools,
             orchestratorPhase: undefined,
+            orchestratorEscalation: undefined,
             orchestratorPlanFilePath: undefined,
           },
           queryTracking,
@@ -2097,10 +2126,13 @@ async function* queryLoop(
 
     let orchestratorTransitionNote: UserMessage | null = null
     if (orchestratorActive && orchestratorConfig) {
+      const inPlanMode =
+        updatedToolUseContext.getAppState().toolPermissionContext.mode === 'plan'
       const transition = evaluateOrchestratorTransition({
         phase: orchestratorPhase,
         nativePlanMode,
-        exitedPlanMode: updatedToolUseContext.getAppState().toolPermissionContext.mode !== 'plan',
+        enteredPlanMode: !nativePlanMode && inPlanMode,
+        exitedPlanMode: nativePlanMode && !inPlanMode,
         handoffCount: orchestratorHandoffCount,
         consecutiveErrors: orchestratorConsecutiveErrors,
         activePlan: orchestratorActivePlan,
@@ -2118,8 +2150,8 @@ async function* queryLoop(
       if (transition.transitionEvent) {
         toolRepetitionTracker.reset()
         setOrchestratorPhase(orchestratorPhase)
-        const plannerLabel = renderModelName(orchestratorConfig.planner.model)
-        const executorLabel = renderModelName(orchestratorConfig.executor.model)
+        const plannerLabel = getRequestModelLabel(orchestratorConfig.planner.model)
+        const executorLabel = getRequestModelLabel(orchestratorConfig.executor.model)
         const suffix = transition.reason ? ` (${transition.reason})` : ''
         if (transition.transitionEvent === 'handoff') {
           yield createSystemMessage(

@@ -96,7 +96,10 @@ import {
   getSmallFastModel,
   isNonCustomOpusModel,
 } from '../../utils/model/model.js'
-import { getOrchestratorModelError } from '../../utils/model/modelAllowlist.js'
+import {
+  getInvalidModelTargetError,
+  getOrchestratorModelError,
+} from '../../utils/model/modelAllowlist.js'
 import {
   isOrchestratorModel,
   normalizeOrchestratorConfig,
@@ -1048,20 +1051,20 @@ async function* queryModel(
   StreamEvent | AssistantMessage | SystemAPIErrorMessage,
   void
 > {
-  if (isOrchestratorModel(options.model)) {
-    const config = normalizeOrchestratorConfig(
-      getSettings_DEPRECATED()?.orchestrator,
-    )
-    const error = getOrchestratorModelError(config)
-    if (error) {
-      yield createAssistantAPIErrorMessage({
-        content: error,
-        error: 'invalid_request',
-      })
-      return
-    }
-    options = { ...options, model: config.planner.model }
+  const pair = isOrchestratorModel(options.model)
+    ? normalizeOrchestratorConfig(getSettings_DEPRECATED()?.orchestrator)
+    : undefined
+  const modelError = pair
+    ? getOrchestratorModelError(pair)
+    : getInvalidModelTargetError(options.model)
+  if (modelError) {
+    yield createAssistantAPIErrorMessage({
+      content: modelError,
+      error: 'invalid_request',
+    })
+    return
   }
+  if (pair) options = { ...options, model: pair.planner.model }
   // Check cheap conditions first — the off-switch await blocks on GrowthBook
   // init (~10ms). For non-Opus models (haiku, sonnet) this skips the await
   // entirely. Subscribers don't hit this path at all.

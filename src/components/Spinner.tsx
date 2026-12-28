@@ -37,10 +37,11 @@ import { getAllInProcessTeammateTasks } from '../tasks/InProcessTeammateTask/InP
 import { getEffortSuffix } from '../utils/effort.js'
 import { useMainLoopModel } from '../hooks/useMainLoopModel.js'
 import {
+  getOrchestratorRoleConfig,
   isOrchestratorModel,
   normalizeOrchestratorConfig,
 } from '../utils/orchestrator.js'
-import { renderModelName } from '../utils/model/model.js'
+import { getRequestModelLabel } from '../utils/model/modelIdentity.js'
 import { getViewedTeammateTask } from '../state/selectors.js'
 import { TEARDROP_ASTERISK } from '../constants/figures.js'
 import figures from 'figures'
@@ -234,17 +235,15 @@ function SpinnerWithVerbInner({
   const orchestratorPhase = useAppState(s => s.orchestratorPhase)
   const orchestratorConfig = useAppState(s => s.orchestratorConfig)
   const activeMainModel = useMainLoopModel()
-  const normalizedOrchestratorConfig = orchestratorPhase
-    ? normalizeOrchestratorConfig(orchestratorConfig)
+  const orchestratorRole = orchestratorPhase
+    ? getOrchestratorRoleConfig(
+        normalizeOrchestratorConfig(orchestratorConfig),
+        orchestratorPhase,
+      )
     : undefined
-  const orchestratorPhaseLabel =
-    orchestratorPhase && normalizedOrchestratorConfig
-      ? `${orchestratorPhase === 'planning' ? 'Planning' : 'Executing'} · ${renderModelName(
-          orchestratorPhase === 'planning'
-            ? normalizedOrchestratorConfig.planner.model
-            : normalizedOrchestratorConfig.executor.model,
-        )}`
-      : null
+  const orchestratorPhaseLabel = orchestratorRole
+    ? `${orchestratorPhase === 'planning' ? 'Planning' : 'Executing'} · ${getRequestModelLabel(orchestratorRole.model)}`
+    : null
   const effectiveSpinnerSuffix = orchestratorPhaseLabel
     ? spinnerSuffix
       ? `${orchestratorPhaseLabel} · ${spinnerSuffix}`

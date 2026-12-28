@@ -90,7 +90,7 @@ Keyboard: ↑/↓ Navigate  ←/→ Planner  tab Next Field  enter Select  esc G
 - **OpenAI 侧（`packages/@ant/model-provider/src/shared/openaiConvertMessages.ts`、`src/services/api/openai/index.ts`、`src/services/api/openai/requestBody.ts`）**：
   - 新增 `includeReasoningContent` 与 `padEmptyReasoningContent` 开关；对 `gpt-*` 严格端点同时传 `false`（彻底省略 `reasoning_content`），对 DeepSeek/Kimi/GLM 保留兼容行为。
   - 对 `gpt-*` 与 `kimi-k3.1-pro` 省略 DeepSeek 风格的 `thinking` / `chat_template_kwargs` 字段（保留顶层 `reasoning_effort`）。
-  - `openai/index.ts` 用 `modelSupportsEffort(options.model) && thinkingConfig?.type !== 'disabled'` 门控 `reasoning_effort`；`requestBody.ts` 在 `reasoningEffort !== undefined` 时省略 `temperature`；支持 `skipEffortEnvOverride`。
+  - `openai/index.ts` 按解析 `OPENAI_MODEL` 后的实际请求模型判断 Effort 能力并调整档位。禁用思考或目标不支持 Effort 时省略 `reasoning_effort`。发送该参数时省略 `temperature`。角色独立设置仍优先于 `CLAUDE_CODE_EFFORT_LEVEL`，凭据查找和配置编辑沿用原模型。
 - **Provider 判断修复（`src/utils/thinking.ts`、`src/utils/betas.ts`）**：
   - 修复 `modelSupportsThinking()`、`modelSupportsStructuredOutputs()`、`shouldIncludeFirstPartyOnlyBetas()`、`shouldUseGlobalCacheScope()`、`getAllModelBetas()` 透传 `model` 参数，并补上 `canonical.includes('opus-5')`，避免全局 `modelType: 'openai'` / `CLAUDE_CODE_USE_OPENAI=1` 时误关 Claude Opus 5.5 的思考与 1P beta。
 
@@ -100,9 +100,12 @@ Keyboard: ↑/↓ Navigate  ←/→ Planner  tab Next Field  enter Select  esc G
   - 默认 Planner 禁用 `Agent`（含旧别名 `Task`）、`SendMessage`、计划模式切换和编辑工具。工具池排除没有只读判定的工具，MCP 工具需要明确声明只读，且不能声明为破坏性操作。
   - `src/services/tools/toolExecution.ts` 在输入解析后和权限处理后检查工具与参数。Planner 可以运行通过只读检查的 Bash 命令。所有调用仍遵守用户权限。
   - 显式启用原生 Plan Mode 时，Planner 保留 `ExitPlanMode`，只能用 `Write` 和 `Edit` 修改当前计划文件，隐藏 `handoff_to_executor`。仅在审批成功并退出计划模式后进入 Executor。批准时如选择清空上下文，新查询从本次批准的计划开始执行，恢复旧历史不会重放审批。
-  - `formatExecutorToolsSummary()` 注入 `## Executor Tools Available`（含动态 MCP 工具）。
+  - 模型调用 `EnterPlanMode` 和 `escalate_to_planner` 共用交接次数限制。回到 Planner 前必须为交回 Executor 留出一次切换机会。额度不足时，两种入口都会从工具列表和 Planner 看到的执行工具摘要中移除。执行端也会拦截越限调用。用户仍可手动开启计划模式并审批。
+  - Executor 成功升级或进入计划模式后，跳过同批中尚未开始的工具调用，逐个返回带原调用 ID 的错误结果并说明原因。流式和非流式执行均遵循这一顺序。升级被拒绝或参数无效时，后续调用继续按原权限处理。
+  - `formatExecutorToolsSummary()` 按下一次交接后的可用工具生成 `## Executor Tools Available`，包含动态 MCP 工具。
   - `buildOrchestratorSystemPromptAddendum()` 强化阶段指引：区分勘探与实质性改动、重规划回应冲突证据、改动先落盘、不盲信狭窄自测、发现一手证据与计划冲突时显式调用 `escalate_to_planner`。
-  - `evaluateOrchestratorTransition()` 按工具调用 ID 查找最后一次成功结果。交接与升级工具在执行时重新验证 Hook 和权限处理后的参数，使用结果中的最终计划、摘要、升级原因及已尝试操作。被拒绝或无效的交接不会触发切换。重复调用和连续 3 批全失败仍可触发自动升级。
+  - `evaluateOrchestratorTransition()` 按工具调用 ID 查找成功结果。工具在首次解析和 Hook、权限处理后均检查 `plan` 和 `reason`，拒绝纯空白并保留有效正文的缩进。被拒绝或无效的控制调用不消耗交接次数，也不计入执行失败。普通执行工具重复调用或连续 3 批全部失败仍可触发自动升级。
+  - 原始 `tool_use` 保留模型提交的内容。若 Hook 或审批修改了计划，配对的 `tool_result` 会明确标出最终生效的正文。主动升级、自动重规划和切换备用模型时，系统提示也携带最后生效的计划，以便历史压缩后仍可核对范围。
 - **`src/query.ts`**：
   - 每轮根据 `orchestratorPhase` 动态切换 `currentModel`、`effectiveEffortValue`、`effectiveTools`、`effectiveSystemPrompt`（每轮顶部复位基础工具池，结束后仅在 `orchestratorActive` 时还原，保留 `refreshTools()` 新连 MCP 工具）。
   - 通过 `getBaseToolUseContext(ctx, concreteModel?)` 将未污染的 `orchestratorBaseTools`（与具体 `currentModel`）传给 `handleStopHooks`、`tryReactiveCompact` 和 `maybeGenerateTaskSummary`。
@@ -116,14 +119,14 @@ Keyboard: ↑/↓ Navigate  ←/→ Planner  tab Next Field  enter Select  esc G
 - **上下文窗口**。`src/utils/context.ts` 按候选配对中较小的实际窗口计算门限。当前用量达到该窗口的 90% 时，三个选择入口都会拦截保存并提示先运行 `/compact`。`src/hooks/useSyncContextTokens.ts` 在会话空闲时从最近一次压缩边界后的消息同步用量，覆盖恢复、回退、压缩与清空。
 - **共享历史与子代理**。`FileReadTool` 对共享历史中的文件读取保留安全提醒，Planner 读过的内容也能供 Executor 安全使用。`forkedAgent.ts`、`runAgent.ts` 和 `query.ts` 在子代理继承、指定或刷新工具池时移除两个交接工具，包括 `context: fork` 的 Skill。
 - **Skill 的模型与 Effort**。在 Orchestrator 主会话中，手动输入的 Skill 命令和模型调用的内联 Skill 均沿用当前角色的模型与 Effort。Skill 的正文和工具权限仍然生效。`context: fork` 使用独立的子代理上下文。普通会话执行工具时临时选用 `orchestrator` 或回退到该模式，仅解析为一个具体角色模型，不启用交接工具。
-- **协议路由**。`deepseek`、`moonshot`、`minimax` 等别名的 `[1m]` 是上下文选项。协议、认证和请求体使用去掉该后缀的模型 ID。压缩、旁路请求和 token 估算也会将 `orchestrator` 解析为具体模型。
+- **协议路由**。先识别 `[1m]`、`[2m]` 后缀并解析 `deepseek`、`moonshot`、`minimax` 等别名，再单独判断上下文窗口是否可用。`CLAUDE_CODE_DISABLE_1M_CONTEXT=1` 不改变协议、认证或请求模型 ID。`orchestrator` 是模式名，不能附加窗口后缀，也不能作为提供方的模型覆盖目标。压缩、旁路请求和 token 估算使用具体角色模型。
 - **TUI 组件**：
   - `src/components/EffortSlider.tsx`（新增）：离散 Unicode 滑块（`●━━━━━━━◉`）。
   - `src/components/ModelPicker.tsx`：内联双行配置面板、`FocusZone` 焦点状态机、`useKeybindings` `isActive` 门控与 `undefined | false` 返回避免吞掉 `←/→`、`availableModels` 白名单过滤与不可用时禁止选死、大小写去重、80 列紧凑布局（`columns < 104`）、`onInlinePanelActiveChange` 通知父级隐藏重复底部提示。
   - `src/components/PromptInput/PromptInput.tsx`：在顶层 `useInput` 弹窗守卫加入 `showModelPicker`，避免 `Meta+P` 双按 `Esc` 误触发 Rewind/消息选择器。
   - 单模型的 Effort 显示和左右键操作共用 `getFocusedEffort()`。例如 DeepSeek Flash 读取到旧值 `medium` 时显示 `high`，按左键选中 `low`，按右键选中 `max`。连续按键逐次切换。直接确认或在选择器里按 `Esc` 取消都会保留原设置。
   - 在 `/config` 的模型选择器中按 `Enter` 只更新草稿，涵盖单模型、双角色配对和显式调整的 Effort。重新打开选择器和切换标签页都会保留草稿。返回配置列表后，按 `Enter` 校验并保存，按 `Esc` 丢弃。校验失败时保留草稿和原会话模型。`TeammateModel` 传 `allowOrchestrator={false}`。
-  - `src/components/Spinner.tsx`：通过 `spinnerSuffix` 持续展示 `Planning · <Model>` / `Executing · <Model>`，改用响应式的 `useMainLoopModel()`；`LogoV2.tsx` / `CondensedLogo.tsx` 隐藏误导性全局 `effortSuffix`。
+  - `src/components/Spinner.tsx` 通过 `spinnerSuffix` 持续展示 `Planning · <Model>` / `Executing · <Model>`。阶段标签、切换通知和提示词身份都使用实际请求模型。`LogoV2.tsx` 和 `CondensedLogo.tsx` 隐藏全局 `effortSuffix`。
   - `src/components/messages/SystemTextMessage.tsx`：`OrchestratorTransitionNotice` 免 `verbose` 可见、支持跨行与括号模型名、单外层 `<Text wrap="wrap">` 行内换行、接入 `backgroundColor={bg}` 与 `width="100%"`。
   - `src/components/messages/{AssistantToolUseMessage.tsx,GroupedToolUseContent.tsx,UserToolResultMessage/utils.tsx}`：接入 `findOrchestratorBuiltInTool()` 兜底渲染。
 
@@ -181,10 +184,11 @@ bun test src/utils/__tests__/effort.test.ts \
 
 bun test ./src/services/api/openai/__tests__/queryModelOpenAI.isolated.ts
 ```
-- **第一组 186 项通过，独立 OpenAI 测试 15 项通过，均无失败**。第二条命令单独运行，隔离模块模拟对其他用例的影响。
+- **第一组 204 项通过，独立 OpenAI 测试 17 项通过，均无失败**。第二条命令单独运行，隔离模块模拟对其他用例的影响。
   - `orchestrator.test.ts` 通过 `deps.callModel` 提供模拟响应，验证非交互调用、白名单重载、备用模型、权限改写、原生计划审批、共享文件提醒、阶段身份和子代理工具隔离，并检查流式回退、历史重放与升级后的跨协议请求。
   - `orchestratorConfig.test.tsx` 向 Ink 发送按键，验证重新打开选择器和切换标签页都保留草稿，外层取消不写盘，保存前重新检查白名单和上下文用量，并覆盖压缩与清空后的再次保存。单模型用例覆盖旧值 `medium` 和 `xhigh`、首次按键、连续按键、直接确认和取消。
   - 复审新增 30 个用例，覆盖从普通会话切换模型、带后缀别名的白名单校验、重试期间重载配置、同一批或下一批工具调用中的 Skill 和文件读取、从双角色切回单模型后取消、按原来源保存及状态同步。
+  - 后续新增 18 个专项用例和 2 个独立 OpenAI 用例，覆盖 Hook 改写后的重规划与回退、历史压缩、原生计划模式额度、同批工具的执行顺序和结果配对、纯空白参数、覆盖模型的 Effort 与名称、带后缀别名及白名单收窄。
 - 单元测试覆盖以下行为。
   - 6 个模型的 `getSupportedEffortLevels()`、`clampEffortToSupported()`、`kimi-k3.1-pro` 与 `deepseek-flash` 无 `medium`/`xhigh`、`orchestrator` 返回 `false`、`CLAUDE_CODE_USE_OPENAI=1` 下 `modelSupportsThinking('claude-opus-5-5') === true`。
   - `normalizeOrchestratorConfig()`、`SettingsSchema` 部分配置解析、`resolveConcreteModelForOrchestrator()`、`getOrchestratorEffectiveContextWindow()`。
@@ -202,17 +206,19 @@ bun test ./src/services/api/openai/__tests__/queryModelOpenAI.isolated.ts
 - 在 18 个单模型伪终端场景中核对初始档位、写盘结果和模拟接口收到的 `reasoning_effort`，覆盖 `/model`、`Meta+P` 和 `/config` 三个入口。
 - 在 18 个非交互 CLI 场景中验证 `deepseek[1m]`、`moonshot[1m]` 和 `minimax[1m]` 与各自完整 ID 的双向匹配，并确认白名单能拦截未获准的版本和 `OPENAI_MODEL` 覆盖目标。
 - 在原生 Plan Mode 中写入并编辑计划文件，分别选择保留上下文和清空上下文后批准，确认 Executor 收到最后一版计划。另检查非交互调用无法绕过审批。
+- 使用本地接口重放 31 个复审场景和 20 个补充场景。Claude 和 GPT 担任 Planner 时，Executor 成功升级或进入原生计划模式都会跳过同批后续 Bash 写入。Hook 将升级原因改成空白时，升级失败，后续已获允许的写入仍可执行。
+- 在伪终端中分别将 `OPENAI_MODEL` 指向 DeepSeek Flash 和 Kimi K3.1 Pro。Planner 和 Executor 的阶段标签与请求身份均显示实际模型，配置的 `xhigh` 和 `medium` 在请求中均调整为 `high`。禁用 1M 后，直接输入带后缀的三个内置别名仍走 Chat Completions，输入 `orchestrator[1m]` 时保留原选择。
 
 ### 5.3 全仓对照结果
-在隔离的工作副本中使用 Bun 1.3.11。最后一列以 P3 修复后的未提交代码为对照，单独统计本次复审的四个 P1。
+在隔离的工作副本中使用 Bun 1.3.11。最后一列以复审 P1 修复后的 `9bd59db` 为对照。
 
-| 检查方式 | P2 修复前 | P2 修复后 | P3 修复后 | 复审 P1 修复后 |
-|---|---|---|---|---|
-| 全仓 `bun test` | 2,571 通过，41 失败 | 2,616 通过，39 失败 | 2,622 通过，39 失败 | 2,652 通过，39 失败 |
-| 每个测试文件单独启动 Bun | 2,574 通过，38 失败 | 2,617 通过，38 失败 | 2,623 通过，38 失败 | 2,653 通过，38 失败 |
-| `tsc --noEmit`，额外纳入两个集成测试文件 | 581 条诊断 | 570 条诊断 | 570 条诊断 | 570 条诊断 |
+| 检查方式 | P2 修复前 | P2 修复后 | P3 修复后 | 复审 P1 修复后 | 复审 P2、P3 修复后 |
+|---|---|---|---|---|---|
+| 全仓 `bun test` | 2,571 通过，41 失败 | 2,616 通过，39 失败 | 2,622 通过，39 失败 | 2,652 通过，39 失败 | 2,670 通过，39 失败 |
+| 每个测试文件单独启动 Bun | 2,574 通过，38 失败 | 2,617 通过，38 失败 | 2,623 通过，38 失败 | 2,653 通过，38 失败 | 2,671 通过，38 失败 |
+| `tsc --noEmit`，额外纳入两个集成测试文件 | 581 条诊断 | 570 条诊断 | 570 条诊断 | 570 条诊断 | 570 条诊断 |
 
-- 复审修复前后，全仓和按文件独立运行的失败用例名单均未变化。TypeScript 诊断按文件、错误码和内容比对无新增。对本次改动的 21 个源码和测试文件运行 `biome lint`，0 个错误，2 条警告和 4 条提示均已存在。
+- 复审 P2、P3 修复前后，全仓和按文件独立运行的失败用例名单均未变化。TypeScript 诊断按文件、错误码和内容比对无新增。对 21 个改动的源码和测试文件运行 `biome lint`，0 个错误，4 条警告和 10 条提示均已存在。
 - P3 新增 6 个单模型按键用例。修复前，5 个涉及方向键的用例失败，直接确认的对照用例通过。修复后 6 个用例全部通过。
 - 两种测试方式均未新增失败用例。移除 AgentTool 测试中影响其他模块的全局模拟后，两项 Joyship 测试在全仓运行时恢复通过。
 - 按文件和 TypeScript 诊断编号对照，最初评审发现的 21 条新增类型错误已全部消除。当前诊断比 `ab584f4` 的 573 条少 3 条，仓库仍有既有类型错误。

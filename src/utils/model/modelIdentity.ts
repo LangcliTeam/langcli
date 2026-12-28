@@ -1,8 +1,17 @@
 import { isOrchestratorModel } from '../orchestrator.js'
 import { asSystemPrompt, type SystemPrompt } from '../systemPromptType.js'
 import { isUndercover } from '../undercover.js'
-import { getCanonicalName, getMarketingNameForModel } from './model.js'
+import {
+  getCanonicalName,
+  getMarketingNameForModel,
+  renderModelName,
+} from './model.js'
 import { getRequestModelId } from './providers.js'
+
+/** Live labels follow provider overrides. Pickers keep the configured model. */
+export function getRequestModelLabel(model: string): string {
+  return renderModelName(getRequestModelId(model))
+}
 
 /** Keep the identity and cutoff together, outside the cached environment.
  * The Orchestrator sentinel has no identity until query() selects a role.

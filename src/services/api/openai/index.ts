@@ -279,17 +279,17 @@ export async function* queryModelOpenAI(
       `[OpenAI] Request body model=${openaiModel}, max_tokens=${maxTokens}, baseURL=${(client as any).baseURL || 'default'}`,
     )
 
-    // Resolve effort only when the model supports it and thinking isn't disabled.
+    // Credentials follow the configured model, capabilities follow the wire ID.
     const effortValue =
-      modelSupportsEffort(options.model) && thinkingConfig?.type !== 'disabled'
+      modelSupportsEffort(openaiModel) && thinkingConfig?.type !== 'disabled'
         ? options.skipEffortEnvOverride
           ? options.effortValue !== undefined
             ? clampEffortToSupported(
-                options.model,
+                openaiModel,
                 convertEffortValueToLevel(options.effortValue),
               )
             : undefined
-          : resolveAppliedEffort(options.model, options.effortValue)
+          : resolveAppliedEffort(openaiModel, options.effortValue)
         : undefined
 
     // Build request body

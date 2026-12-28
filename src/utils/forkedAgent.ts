@@ -475,6 +475,7 @@ export function createSubagentContext(
         !parentState &&
         tools === baseOptions.tools &&
         !refreshTools &&
+        !baseOptions.orchestratorEscalation &&
         !baseOptions.orchestratorPlanFilePath
       ) return baseOptions
       // A child runs its own loop without role transitions. Neither a fork
@@ -486,6 +487,7 @@ export function createSubagentContext(
           ? () => withoutOrchestratorTools(refreshTools())
           : undefined,
         orchestratorPlanFilePath: undefined,
+        orchestratorEscalation: undefined,
         mainLoopModel: resolveAllowedOrchestratorModel(
           mainLoopModel,
           parentState?.orchestratorConfig,

@@ -13,6 +13,7 @@ import type { AttachmentMessage, UserMessage } from '../types/message.js'
 import { lazySchema } from './lazySchema.js'
 import { expandPath } from './path.js'
 import {
+  canEscalateOrchestrator,
   ORCHESTRATOR_MAX_CONSECUTIVE_TOOL_ERRORS,
   ORCHESTRATOR_MAX_HANDOFFS,
   type OrchestratorPhase,
@@ -25,6 +26,15 @@ export function findOrchestratorBuiltInTool(name: string): Tool | undefined {
   if (name === ORCHESTRATOR_HANDOFF_TOOL_NAME) return OrchestratorHandoffTool
   if (name === ORCHESTRATOR_ESCALATE_TOOL_NAME) return OrchestratorEscalateTool
   return undefined
+}
+
+/** Failed attempts to change phase are not execution failures. */
+export function isOrchestratorControlTool(name: string): boolean {
+  return (
+    name === ENTER_PLAN_MODE_TOOL_NAME ||
+    name === ORCHESTRATOR_HANDOFF_TOOL_NAME ||
+    name === ORCHESTRATOR_ESCALATE_TOOL_NAME
+  )
 }
 
 const PLANNER_DISALLOWED_TOOLS = new Set<string>([
@@ -80,7 +90,7 @@ const handoffInputSchema = lazySchema(() =>
   z.strictObject({
     plan: z
       .string()
-      .min(1)
+      .regex(/\S/, 'The execution plan must contain non-whitespace text')
       .describe('Concrete step-by-step execution plan for the Executor model'),
     summary: z
       .string()
@@ -91,7 +101,10 @@ const handoffInputSchema = lazySchema(() =>
 type HandoffInputSchema = ReturnType<typeof handoffInputSchema>
 
 const handoffOutputSchema = lazySchema(() =>
-  handoffInputSchema().extend({ handedOff: z.literal(true) }),
+  handoffInputSchema().extend({
+    handedOff: z.literal(true),
+    planReplaced: z.boolean().optional(),
+  }),
 )
 type HandoffOutput = z.infer<ReturnType<typeof handoffOutputSchema>>
 
@@ -134,17 +147,36 @@ export const OrchestratorHandoffTool: Tool<HandoffInputSchema, HandoffOutput> =
     renderToolUseRejectedMessage() {
       return null
     },
-    async call(input) {
+    async call(input, context, _canUseTool, parent) {
       // Hooks and approval handlers can replace input after initial validation.
       const approved = handoffInputSchema().parse(input)
-      return { data: { handedOff: true as const, ...approved } }
+      // Preserve the model's original tool_use for auditing. Record a changed
+      // plan in its paired result so later roles and fallbacks see it too.
+      const unchanged =
+        Array.isArray(parent.message.content) &&
+        parent.message.content.some(
+          block =>
+            block.type === 'tool_use' &&
+            block.id === context.toolUseId &&
+            handoffInputSchema().safeParse(block.input).data?.plan ===
+              approved.plan,
+        )
+      return {
+        data: {
+          handedOff: true as const,
+          ...approved,
+          ...(!unchanged && { planReplaced: true }),
+        },
+      }
     },
     mapToolResultToToolResultBlockParam(output, toolUseID) {
       const label = output.summary ? ` (${output.summary})` : ''
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
-        content: `Plan handed off to Executor${label}. Proceed with executing the plan step by step.`,
+        content: output.planReplaced
+          ? `Plan handed off to Executor${label}. The approved plan below supersedes the original tool input:\n${output.plan}`
+          : `Plan handed off to Executor${label}. Proceed with executing the plan step by step.`,
       }
     },
   })
@@ -153,7 +185,7 @@ const escalateInputSchema = lazySchema(() =>
   z.strictObject({
     reason: z
       .string()
-      .min(1)
+      .regex(/\S/, 'The escalation reason must contain non-whitespace text')
       .describe('Why execution is blocked or needs replanning'),
     attempted: z
       .string()
@@ -209,7 +241,13 @@ export const OrchestratorEscalateTool: Tool<
   },
   async call(input) {
     const approved = escalateInputSchema().parse(input)
-    return { data: { escalated: true as const, ...approved } }
+    return {
+      data: { escalated: true as const, ...approved },
+      contextModifier: ctx => ({
+        ...ctx,
+        options: { ...ctx.options, orchestratorEscalation: 'pending' },
+      }),
+    }
   },
   mapToolResultToToolResultBlockParam(output, toolUseID) {
     return {
@@ -249,15 +287,19 @@ export function buildOrchestratorTools(
       ? plannerTools
       : [...plannerTools, OrchestratorHandoffTool]
   }
-  if (handoffCount < ORCHESTRATOR_MAX_HANDOFFS - 1) {
+  if (canEscalateOrchestrator(handoffCount)) {
     return [...available, OrchestratorEscalateTool]
   }
-  return available
+  return available.filter(t => t.name !== ENTER_PLAN_MODE_TOOL_NAME)
 }
 
-export function formatExecutorToolsSummary(baseTools: Tools): string[] {
+export function formatExecutorToolsSummary(
+  baseTools: Tools,
+  nextHandoffCount = 1,
+): string[] {
+  const tools = buildOrchestratorTools(baseTools, 'executing', nextHandoffCount)
   return Array.from(
-    new Set(withoutOrchestratorTools(baseTools).map(tool => tool.name)),
+    new Set(withoutOrchestratorTools(tools).map(tool => tool.name)),
   ).sort()
 }
 
@@ -309,9 +351,10 @@ export function buildOrchestratorSystemPromptAddendum(params: {
       `- Pure Q&A or read-only lookups can be answered directly without calling the handoff tool.`,
       ...replanNote,
       ...toolsContext,
+      ...(activePlan ? ['', '## Plan under review', activePlan] : []),
     ].join('\n')
   }
-  const canEscalate = handoffCount < ORCHESTRATOR_MAX_HANDOFFS - 1
+  const canEscalate = canEscalateOrchestrator(handoffCount)
   return [
     '# Orchestrator Mode — Executor Phase',
     `You are the Executor model (${executorModelName}). Execute the active plan directly using your editing and shell tools, make deliverables durable on disk before finishing or escalating, and verify against the real requirements (do not rely on a narrow self-test alone).`,
@@ -319,6 +362,7 @@ export function buildOrchestratorSystemPromptAddendum(params: {
       ? [
           `- If primary-source evidence contradicts the plan (the file says X while the plan assumes Y), do NOT silently override the plan or keep retrying — call \`${ORCHESTRATOR_ESCALATE_TOOL_NAME}\` with the exact conflicting evidence and what you tried to return control to the Planner (${plannerModelName}).`,
           `- Also escalate when errors recur, the approach stops converging, or a design decision is missing.`,
+          '- Make escalation the last tool call in your response. Later calls will be skipped.',
         ].join('\n')
       : `- Handoff budget reached (${ORCHESTRATOR_MAX_HANDOFFS}). Finish the task if feasible or clearly report any remaining blockers.`,
     ...(activePlan ? ['', '## Active Plan', activePlan] : []),
@@ -394,6 +438,7 @@ export function evaluateOrchestratorTransition(params: {
   toolResults: (UserMessage | AttachmentMessage)[]
   repetitionTriggered: boolean
   nativePlanMode?: boolean
+  enteredPlanMode?: boolean
   exitedPlanMode?: boolean
   maxHandoffs?: number
   maxConsecutiveErrors?: number
@@ -424,7 +469,8 @@ export function evaluateOrchestratorTransition(params: {
     ) {
       return {
         nextPhase: 'executing',
-        nextHandoffCount: handoffCount + 1,
+        // A user can still enter and approve a native plan at the limit.
+        nextHandoffCount: Math.min(handoffCount + 1, maxHandoffs),
         nextConsecutiveErrors: 0,
         nextActivePlan: approved.data.plan ?? undefined,
         transitionEvent: 'handoff',
@@ -444,25 +490,31 @@ export function evaluateOrchestratorTransition(params: {
     if (handoff.success) {
       return {
         nextPhase: 'executing',
-        nextHandoffCount: handoffCount + 1,
+        nextHandoffCount: Math.min(handoffCount + 1, maxHandoffs),
         nextConsecutiveErrors: 0,
         nextActivePlan: handoff.data.plan,
         transitionEvent: 'handoff',
         reason: handoff.data.summary,
       }
     }
-  } else if (handoffCount < maxHandoffs - 1) {
+  } else if (canEscalateOrchestrator(handoffCount, maxHandoffs)) {
     const escalation = escalateOutputSchema().safeParse(
       output(ORCHESTRATOR_ESCALATE_TOOL_NAME),
     )
-    if (escalation.success) {
+    // Count only model-initiated entry. A user may have switched modes
+    // independently while a tool was running.
+    const enteredPlanMode =
+      params.enteredPlanMode && output(ENTER_PLAN_MODE_TOOL_NAME) !== undefined
+    if (escalation.success || enteredPlanMode) {
       return {
         nextPhase: 'planning',
         nextHandoffCount: handoffCount + 1,
         nextConsecutiveErrors: 0,
         nextActivePlan: activePlan,
         transitionEvent: 'escalate_explicit',
-        reason: escalation.data.reason,
+        reason: escalation.success
+          ? escalation.data.reason
+          : 'Entered plan mode',
       }
     }
   }
@@ -470,11 +522,7 @@ export function evaluateOrchestratorTransition(params: {
   if (phase === 'executing') {
     const ignoredIds = new Set<string>(
       toolUseBlocks
-        .filter(
-          b =>
-            b.name === ORCHESTRATOR_HANDOFF_TOOL_NAME ||
-            b.name === ORCHESTRATOR_ESCALATE_TOOL_NAME,
-        )
+        .filter(b => isOrchestratorControlTool(b.name))
         .map(b => b.id),
     )
     const { total, errored } = getToolResultStats(toolResults, ignoredIds)
@@ -485,7 +533,8 @@ export function evaluateOrchestratorTransition(params: {
           ? consecutiveErrors + 1
           : 0
 
-    if (handoffCount < maxHandoffs - 1) {
+    // Invalid or denied control calls alone must not trigger auto-escalation.
+    if (total > 0 && canEscalateOrchestrator(handoffCount, maxHandoffs)) {
       if (repetitionTriggered) {
         return {
           nextPhase: 'planning',
